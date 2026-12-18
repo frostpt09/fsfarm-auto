@@ -1,0 +1,5 @@
+*.bak
+源码参考/
+*.log
+.env*
+node_modules/
