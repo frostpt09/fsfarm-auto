@@ -33,7 +33,22 @@ return (async()=>{
    cfg.useGold=false
    const noGold=optimize(land)
    assert(!noGold.center && !noGold.main.seq.includes('30'))
+   const singleRate=optimize(land,true)
+   assert.equal(singleRate.strategy,'single')
+   assert(!singleRate.rows.gold && !singleRate.rows.max)
+   farm.tax={effectiveRate:99}
+   assert.equal(optimize(land,true).net,singleRate.net)
    cfg.useGold=true
+   farm.player.hasGoldenHoe=false
+   assert.equal(optimize(land,true).strategy,'single')
+   farm.player.hasGoldenHoe=true
+   cfg.mode='hourly'
+   selected=singleRate
+   assert(!usesTeams())
+   request=null
+   await runMode()
+   assert.equal(request[0],'plant')
+   cfg.mode='profit'
    console.log(key,'optimizer OK')
  }
  shopItems.forEach(x=>x.rewardSeniority=0)

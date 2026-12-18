@@ -9,12 +9,43 @@ return (async()=>{
   toggle=async()=>{running=false;stopped=true}
   const durations=[[30,30,30],[30,30,10],[30,30,5],[20,20,20],[60,30,15],[15,60,30]]
   const empty=slot=>({slot,empty:true,buff:false})
-  for(const key of Object.keys(plans)) for(const mode of Object.keys(recipes)){
+  const rates=process.argv.includes('--hourly')
+  for(const key of Object.keys(plans)) for(const mode of rates?['hourly']:Object.keys(recipes)){
     let red=key==='red_land', black=key==='black_land', speed=red?1:black?.5:2
     boot={crops:species.map((id,i)=>({id,growMinutes:durations[i]})),shopItems:['28','29','30','50'].map((id,i)=>({id,growthMinutes:[30,60,1000,60][i]*(black?.25:1)}))}
-    farm={land:{key,growthSpeedMultiplier:speed},player:{buffGolden:Array(12).fill(0),hasGoldenHoe:true,statues:[],gigantamaxStatues:[],seeds:Object.fromEntries(species.map(id=>[id,1000])),tools:{28:1000,29:1000,30:1000,50:1000}},plots:Array.from({length:12},(_,i)=>empty(i))}
+    boot.shopItems.forEach((item,i)=>item.yieldPct=[10,50,300,75][i])
+    farm={land:{key,growthSpeedMultiplier:speed,needsWater:!red},player:{buffGolden:Array(12).fill(0),hasGoldenHoe:true,statues:[],gigantamaxStatues:[],seeds:Object.fromEntries(species.map(id=>[id,1000])),tools:{28:1000,29:1000,30:1000,50:1000}},plots:Array.from({length:12},(_,i)=>empty(i))}
     cfg.mode=mode;cfg.goal=1;cfg.useGold=true;activeLand=key;running=true;stopped=false
     const P=farm.plots,B=farm.player.buffGolden, used=[],won=[], touched=new Set()
+    if(rates){
+      boot=require('./calculate.cjs')()
+      Object.assign(SEED_ITEM,boot.seeds)
+      farm.land=boot.lands.find(l=>l.key===key)
+      for(const item of boot.shopItems)if(item.toolKind==='FERTILIZER')
+        item.growthMinutes=item.rawGrowthMinutes*farm.land.fertilizerGrowthMultiplier
+      farm.player.nextCompostMultiplier=3
+      farm.tax={effectiveRate:99,day:1000,week:5000}
+      cfg.actionGapMs=1000
+      selected=optimize(farm.land,true)
+      assert.equal(selected.strategy,'max')
+      for(const r of Object.values(selected.rows)){
+        assert(r.net<=selected.net)
+        assert(Math.abs(r.gross-r.cost-r.net)<1e-6)
+        const n=r.strategy==='single'?12:r.strategy==='gold'?2:1
+        const m=r.strategy==='gold'?4:3
+        boot.shopItems.forEach(item=>{
+          const i=r.ids.indexOf(item.id)
+          if(!item.perUserLimit||i<0)return
+          const used=r.use[i]*n*60/r.period+(r.side?r.side.use[i]*m*60/r.side.period:0)
+          const grant=red?({'28':5,'29':1,'50':3}[item.id]||0):0
+          assert(used<=item.perUserLimit+grant/24+1e-6)
+        })
+      }
+      if(process.argv.includes('--gold')) selected=selected.rows.gold
+      assert(!selected.main.seq.includes('30'))
+      assert.notEqual(selected.main.crop.id,selected.side.main.crop.id)
+      resumeAt.fill(0)
+    }
     setupTeams()
     let fails=0
     function stage(p,work=0){
@@ -53,13 +84,18 @@ return (async()=>{
         }else{P[slot]=empty(slot);B[slot]=0}
       }else if(a==='fertilize'){
         const id=x.itemId
-        if(g){
+        if(rates){
+          if(id==='30')assert(g && g.focus===slot && g.slots.every(i=>i===slot||P[i].canHarvest))
+          if(p.buff && g && slot===g.focus && kind==='max')assert.equal(id,recipeIds[p.events.length])
+          if(!p.buff)assert.equal(id,(g?selected:selected.side).fill.seq[p.stageIndex])
+          used.push(id)
+        }else if(g){
           assert.equal(g.focus,slot)
-          if(kind==='max') assert.equal(p.gigantamaxNextFertilizerId,id)
+          if(kind==='max') assert.equal(isFruit(p)?p.gigantamaxNextFertilizerId:recipeIds[p.events.length],id)
           if(id==='30') assert(g.slots.every(i=>i===slot||P[i].canHarvest))
           used.push(id)
         }else assert.notEqual(id,'30')
-        p.events.push(id);p.canFertilizeBase=false;p.fertPct+=10
+        p.events.push(id);p.canFertilizeBase=false;p.fertPct+=shopItem(id).yieldPct||10
         stage(p,shopItem(id).growthMinutes)
       }
       if(g && g.slots.every(i=>!P[i].empty&&isFruit(P[i])&&goldSoil(P[i])&&!giant(P[i]))){

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FS农场 自动极巨化
 // @namespace    fsfarm-auto
-// @version      4.1.0
+// @version      4.2.0
 // @homepageURL  https://github.com/yvesooi09/fsfarm-auto
 // @supportURL   https://github.com/yvesooi09/fsfarm-auto/issues
 // @downloadURL  https://raw.githubusercontent.com/yvesooi09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js
@@ -56,6 +56,8 @@
       throw Error('请确认账号、已认领土地和地块格式');
     if (activeLand && activeLand !== key) throw Error('土地已更换，请重新开始');
     activeLand = key;
+    if (running && cfg.mode==='hourly' && selected && farm && activeLand===farm.land.key)
+      accountCycles(farm.plots,data.plots);
     farm = data;
     observedAt = Date.now();
     merging = cfg.mode==='profit' ? !!selected?.center : cfg.mode === 'gmax' && cfg.useGold && !!farm.player.hasGoldenHoe;
@@ -204,10 +206,15 @@
     return false;
   }
 
-  async function ensureTool(id) {
-    if (toolQty(id) >= 1) return true;
+  function reserveForCenter(id,slot) {
+    if (slot===GMAX_CENTER || !(merging || (usesTeams() && kind==='max'))) return 0;
+    return [ITEM.normal,ITEM.high].includes(String(id))?1:0;
+  }
+  async function ensureTool(id,slot=GMAX_CENTER) {
+    const keep=reserveForCenter(id,slot);
+    if (toolQty(id) > keep) return true;
     await buy(id, id === ITEM.gold ? 1 : cfg.buyBatch);   // 金坷垃很贵，一次只买 1 个
-    return toolQty(id) >= 1;
+    return toolQty(id) > keep;
   }
   async function ensureSeed(crop) {
     if (seedQty(crop) >= 1) return true;
@@ -341,7 +348,7 @@
     }
     panel.querySelector('#fsa-guide').textContent=lines.join('\n');
   }
-  function optimize(land) {
+  function optimize(land,byHour=false) {
     // 以统一税前货值比较生产成本，允许跨日存粮。
     const target=1000;
     const shop = boot.shopItems.filter(i=>i.enabled && i.stock !== 0 &&
@@ -374,6 +381,7 @@
       // 逐阶段枚举，进度可溢出，需浇水时避免越过完整阶段。
       function visit(end, stage, carry, time, pct, seq) {
         if (stage >= end) {
+          if (byHour && end===2 && carry>=crop.growMinutes[2]) return;
           const plan = {crop,seed,seq,time:time+2*delay,pct,value};
           if (end===2) fills.push(plan);
           else if (value>0) mains.push(plan);
@@ -395,6 +403,7 @@
       visit(2,0,0,0,0,[]);
       if (value>0) visit(3,0,0,0,0,[]);
     }
+    if (byHour) return rateCompare({land,prices,caps,free,recipe,canMerge,delay,mains,fills});
     let best = null;
     // 单种或九格极巨化加三格同品种单种，按同一周期折算。
     function score(main,fill,center) {
@@ -437,14 +446,149 @@
     return best;
   }
 
+  // 单位时间模式按持续生产比较。组与侧格独立轮作，合用同一份限购和每日赠肥。
+  const layoutsText={single:'12 格单种',gold:'两组巨大化 + 4 单格',max:'极巨化 + 3 单格'};
+  const hourly=()=>cfg.mode==='hourly';
+  const usesTeams=()=>Object.hasOwn(recipes,cfg.mode) || (hourly() && !!selected && selected.strategy!=='single');
+  function rateCompare({land,prices,caps,free,recipe,canMerge,delay,mains,fills}) {
+    const rows={single:null,gold:null,max:null}, options={single:[],gold:[],max:[]};
+    const ids=Object.keys(prices);
+    const limits=ids.map(id=>(caps[id]+(free[id]||0))/24);
+    const crops=new Map();
+    const yieldOf=(plan,pct,buff)=>Math.max(1,Math.floor(plan.crop.harvestAmount *
+      land.harvestMultiplier*(1+3*0.1+pct/100)*(buff?farm.player.nextCompostMultiplier:1)));
+    const used=(p)=>[p.seed,...p.seq.filter(Boolean)];
+    for (const m of mains) {
+      const c=m.crop.id;
+      if (!crops.has(c)) crops.set(c,{gold:[],max:null});
+      const key=crops.get(c);
+      const applied=m.seq.filter(Boolean);
+      if (applied.at(-1)===ITEM.gold && applied.filter(id=>id===ITEM.gold).length===1)
+        key.gold.push(m);
+      if (applied.length<=2 && applied.every((id,i)=>id===recipeIds[i])) {
+        const span=m.time+(3-applied.length)*delay;
+        if (!key.max || span<key.max.span) key.max={m,span};
+      }
+    }
+    // 每个候选按一次完整轮作建账，保留同品种中没有被全面超越的组合。
+    function offer(strategy,main,fill,center,minutes,yieldN,items) {
+      const use=ids.map(()=>0);
+      for (const [list,n] of items) for (const id of list) use[ids.indexOf(id)]+=n;
+      const gross=yieldN*main.value;
+      const margin=gross-use.reduce((v,n,i)=>v+n*prices[ids[i]],0);
+      const bestCase=margin+use.reduce((v,n,i)=>v+(free[ids[i]]?n*prices[ids[i]]:0),0);
+      if (!(bestCase>0 && minutes>0)) return;
+      const list=options[strategy];
+      // 只移除在相同受限物资消耗下更慢且利润更低的方案。
+      const group=main.crop.id+'|'+use.map((n,i)=>Number.isFinite(limits[i])||free[ids[i]]?n:0).join(',');
+      const candidate={group,strategy,main,fill,center,minutes,yieldN,gross,margin,use,ids};
+      for(let i=list.length-1;i>=0;i--){
+        const old=list[i];
+        if (group!==old.group) continue;
+        if (old.margin>=margin && old.minutes<=minutes) return;
+        if (margin>=old.margin && minutes<=old.minutes) list.splice(i,1);
+      }
+      list.push(candidate);
+    }
+    const normalChance=0.05, extremeChance=0.5;
+    for(const main of mains) for(const fill of fills) {
+      const buff=!!fill, prep=fill?.time||0, outer=yieldOf(main,main.pct,buff);
+      const materials=[...used(main),...(fill?used(fill):[])];
+      if (main.seq.includes(ITEM.gold)) continue;
+      offer('single',main,fill,null,prep+main.time,outer,[[materials,1]]);
+      if (!canMerge || !buff || !species.includes(main.crop.id)) continue;
+      const {max,gold}=crops.get(main.crop.id);
+      const base=[main.seed,...used(fill)];
+      if (max) {
+        const middle=yieldOf(main,recipe.reduce((s,f)=>s+f.pct,0),true);
+        // 失败时四格由金坷垃触发格保底合并，剩余五格正常收成。
+        const expected=extremeChance*9*middle+(1-extremeChance)*(4*middle+5*outer);
+        const minutes=prep+Math.max(main.time,max.m.time)+(3-max.m.seq.filter(Boolean).length+2)*delay;
+        offer('max',main,fill,max.m,minutes,expected,[[materials,8],[base,1],[recipeIds,1]]);
+      }
+      for (const trigger of gold) {
+        // 三格先熟再种触发格。已有成熟格各有一次提前合并的机会。
+        const reach=(1-normalChance)**3;
+        const expected=4*(reach*yieldOf(main,trigger.pct,true)+(1-reach)*outer);
+        const minutes=prep+main.time+2*delay+reach*trigger.time+(1-reach)*delay;
+        offer('gold',main,fill,trigger,minutes,expected,[[materials,3],[base,1],[trigger.seq.filter(Boolean),reach]]);
+      }
+    }
+    // x、y 为主区与副区每小时轮数。线性约束与赠肥折点的交点中取净值最高者。
+    const relevant=ids.map((id,i)=>i).filter(i=>Number.isFinite(limits[i])||free[ids[i]]);
+    function compare(a,b,n,m) {
+      const k=a.strategy;
+      const xMax=60/a.minutes, yMax=b?60/b.minutes:0;
+      const u=a.use.map(v=>v*n), v=b?b.use.map(t=>t*m):ids.map(()=>0);
+      // 共享限购按占地预留最低配额，避免把低收益区域无限期闲置。
+      let xMin=xMax,yMin=yMax;
+      for(const i of relevant){
+        if(u[i]) xMin=Math.min(xMin,limits[i]*(k==='single'?1:k==='gold'?8/12:9/12)/u[i]);
+        if(v[i]) yMin=Math.min(yMin,limits[i]*(k==='gold'?4/12:3/12)/v[i]);
+      }
+      const lines=[[1,0,xMax],[0,1,yMax]];
+      if(xMin<xMax) lines.push([1,0,xMin]);
+      if(yMin<yMax) lines.push([0,1,yMin]);
+      for(const i of relevant){
+        if (!u[i]&&!v[i]) continue;
+        if (Number.isFinite(limits[i])) lines.push([u[i],v[i],limits[i]]);
+        if (free[ids[i]]) lines.push([u[i],v[i],free[ids[i]]/24]);
+      }
+      for(let i=0;i<lines.length;i++)for(let j=i+1;j<lines.length;j++){
+        const [p,q,r]=lines[i], [s,t,w]=lines[j], det=p*t-q*s;
+        if (!det) continue;
+        const x=(r*t-w*q)/det, y=(p*w-s*r)/det;
+        if (x<=0 || x<xMin-1e-8 || x>xMax+1e-8 || y<yMin-1e-8 || y>yMax+1e-8 || (b && y===0)) continue;
+        let net=a.margin*x*n+(b?b.margin*y*m:0);
+        for(const z of relevant) {
+          const qty=u[z]*x+v[z]*y;
+          if(qty>limits[z]+1e-7) { net=-Infinity; break; }
+          net+=Math.min(qty,(free[ids[z]]||0)/24)*prices[ids[z]];
+        }
+        if (!Number.isFinite(net) || rows[k] && net<=rows[k].net+1e-7) continue;
+        const gross=a.gross*x*n+(b?b.gross*y*m:0);
+        rows[k]={...a,net,gross,cost:gross-net,period:60/x,
+          side:b?{...b,period:60/y}:null};
+      }
+    }
+    for(const a of options.single) compare(a,null,12,0);
+    for(const k of ['gold','max']) for(const a of options[k]) for(const b of options.single){
+      if (a.main.crop.id===b.main.crop.id) continue;
+      compare(a,b,k==='gold'?2:1,k==='gold'?4:3);
+    }
+    const best=Object.values(rows).filter(Boolean).sort((a,b)=>b.net-a.net)[0];
+    return best?{...best,rows}:null;
+  }
+
+  function rateText(result) {
+    const detail=p=>(p.fill?p.fill.crop.name+'沤肥 '+seqText(p.fill)+'，':'直接种植，')+
+      p.main.crop.name+' '+seqText(p.main);
+    return Object.entries(result.rows).map(([k,v])=>layoutsText[k]+' '+(v?v.net.toFixed(1):'不可用')).join(' ｜ ')+
+      '\n推荐 '+layoutsText[result.strategy]+' · '+detail(result)+
+      (result.center?'\n触发格 '+seqText(result.center)+(result.strategy==='max'?'，按提示补齐配方':''):'')+
+      (result.side?'\n侧格 '+detail(result.side):'')+
+      '\n每小时货值 '+result.gross.toFixed(1)+' − 成本 '+result.cost.toFixed(1)+' = '+result.net.toFixed(1)+' 资历';
+  }
   let selected = null;
-  const ownCenters = new Set();
+  const resumeAt=Array(12).fill(0);
+  function accountCycles(oldPlots,newPlots) {
+    for(const p of oldPlots) {
+      if(!p.canHarvest || !newPlots[p.slot].empty || newPlots[p.slot].buff) continue;
+      const group=selected.side && teams.find(g=>g.slots.includes(p.slot));
+      const plan=group?selected:(selected.side||selected);
+      const rest=Math.round((plan.period-plan.minutes)*60000);
+      if(rest>0) for(const i of group?.slots||[p.slot]) resumeAt[i]=Date.now()+rest;
+    }
+  }
+  function resting(p) {
+    return hourly() && p.empty && resumeAt[p.slot]>Date.now();
+  }
   const seqText = plan=>plan.seq.map(id=>id?itemName(id):'无').join('→');
   function calculatePlans() {
     selected = null;
     const box=panel.querySelector('#fsa-results');
     showManualGuide();
-    box.textContent='按税前货值 1000 比较种植成本，实际到账以手动回收为准';
+    box.textContent=hourly()?'每小时税前净货值 · 扣除种子和肥料，不计农税，不自动兑换':'按税前货值 1000 比较种植成本，实际到账以手动回收为准';
     box.textContent+='\n常规回收单价（资历/个） '+boot.crops.map(c=>c.name+' '+saleValue(c,boot.shopItems)).join(' · ');
     for (const row of boot.shopItems) {
       if (row.enabled && row.category==='FARM_RECYCLE' && row.rewardSeniority>0 &&
@@ -452,11 +596,12 @@
         box.textContent+='\n'+row.name+'（库存 '+(row.stock??'不限')+'）未计入日收益';
     }
     for (const land of boot.lands) {
-      const result = optimize(land);
+      const result = optimize(land,hourly());
       const row=document.createElement('div');
       row.style.cssText='padding:5px 0;border-bottom:1px solid #555';
       row.textContent=land.name+' · ';
       if (!result) row.textContent+='缺少回收或生长数据';
+      else if(hourly()) row.textContent+=rateText(result);
       else {
         const {main,fill,center,net}=result;
         row.textContent+=main.crop.name+' · '+(center?'9+3':'单种')+' · 税前差额约 '+Math.round(net)+' 资历\n'
@@ -470,17 +615,15 @@
     return selected;
   }
 
-  async function optimizedPlot(p,role) {
-    const {main,fill,center}=selected;
+  async function optimizedPlot(p,role,selection=selected) {
+    if(resting(p)) return;
+    const {main,fill,center}=selection;
     const filler = !!fill && !p.buff;
     const plan = filler ? fill : main;
     if (p.empty) {
-      ownCenters.delete(p.slot);
       if (role==='outer' && p.buff && !isMain(farm.plots[GMAX_CENTER])) return;
       if (!await ensureSeed(plan.crop.id)) { log('缺少'+plan.crop.name+'种子，等待补货',true); return; }
-      const ok=await act(p.slot,'plant',{cropId:plan.crop.id});
-      if (ok && role==='center' && !filler) ownCenters.add(p.slot);
-      return;
+      return act(p.slot,'plant',{cropId:plan.crop.id});
     }
     const matching = p.cropId===plan.crop.id;
     if (matching && filler && p.canCompost) return act(p.slot,'compost');
@@ -493,12 +636,7 @@
           if (role!=='center') return;
           const id=String(p.gigantamaxNextFertilizerId);
           if (!['28','29','30'].includes(id)) throw Error('配方变化，请检查');
-          if (!await ensureTool(id)) {
-            log('缺少'+itemName(id)+'，本轮放弃极巨化并采收',true);
-            if (await act(p.slot,'harvest')) stats.harvests++;
-            return;
-          }
-          return act(p.slot,'fertilize',{itemId:id});
+          return feed(p,id,true);
         }
         if (!block.allFruit && (role==='center' || isMain(block.center))) return;
       }
@@ -508,10 +646,10 @@
     if (!matching || !p.canFertilizeBase) return;
     const mid=role==='center' && !filler;
     const id=(mid?center:plan).seq[p.stageIndex];
-    if (!id || (mid && !ownCenters.has(p.slot))) return;
-    if (mid && id==='29' && Number(p.fertPct)!==Number(shopItem('28')?.yieldPct)) return;
+    if (mid) return advanceCenter(p,center);
+    if (!id) return;
     if (needsWater() && wouldSkipStage(p,id) || filler && wouldReachFruit(p,id)) return;
-    if (await ensureTool(id)) {
+    if (await ensureTool(id,p.slot)) {
       const current=farm.plots[p.slot];
       if (current.cropId!==p.cropId || current.stageIndex!==p.stageIndex || !current.canFertilizeBase) return;
       return act(p.slot,'fertilize',{itemId:id});
@@ -545,7 +683,7 @@
       }
       return;
     }
-    if (cfg.mode==='profit') return optimizedPlot(p,role);
+    if (cfg.mode==='profit' || hourly()) return optimizedPlot(p,role,hourly() && selected.side || selected);
     if (p.empty) {
       // 外围格：中心格还没种上沤过肥的主作物时先别种主作物，免得外围先熟、在九格「合格」之前被 2×2 巨大化拆掉
       if (role === 'outer' && p.buff && !isMain(farm.plots[GMAX_CENTER])) return;
@@ -581,11 +719,9 @@
       if (next) {
         if (!blk.allFruit || ![ITEM.normal, ITEM.high, ITEM.gold].includes(next)) return;
 
-        if (!(await ensureTool(next))) { log(`缺少极巨化需要的 ${itemName(next)}，等待补货`, true); return; }
-        return act(p.slot, 'fertilize', { itemId: next });
+        return feed(p,next,true);
       }
-      // 等待服务器给出准确配方，不用产量加成猜测施肥历史
-      if (!isFruit(p)) return;
+      if (!isFruit(p)) return advanceCenter(p);
       // 九格都结果了却没有配方 → 视为失败/不合格，正常采收
       if (blk.allFruit && !p.gigantamaxNextFertilizerId && p.canHarvest) { if (await act(p.slot, 'harvest')) stats.harvests++; }
       return;
@@ -628,6 +764,7 @@
     return species.map(id=>cropName(id)+' '+statues('gold',id)+'/'+statues('max',id)).join(' · ');
   }
   function chooseKind() {
+    if (hourly()) return selected.strategy;
     if (cfg.mode==='collectBoth') return missing('max').length?'max':'gold';
     return ['maxBest','collectMax'].includes(cfg.mode)?'max':'gold';
   }
@@ -641,6 +778,7 @@
     waiting.clear();
   }
   function teamTarget(team) {
+    if (hourly()) return selected.main.crop.id;
     if (!collectionMode()) return cfg.mode==='giantPick'?cfg.mainCrop:
       (kind==='gold' && activeLand==='red_land'?'watermelon':'cabbage');
     const todo=missing(kind);
@@ -651,7 +789,7 @@
     if (preview) return;
     const box=panel?.querySelector('#fsa-plan');
     if (!box) return;
-    box.textContent=farm.land.name+' · '+recipes[cfg.mode]+' · '+(kind==='max'?'3×3':'2×2')+'\n'+
+    box.textContent=farm.land.name+' · '+(hourly()?'无税时薪':recipes[cfg.mode])+' · '+(kind==='max'?'3×3':'2×2')+'\n'+
       teams.map(g=>(g.focus+1)+'号'+(kind==='max'?'中心':'触发')+' · '+(g.id?cropName(g.id):'待命')+(g.drain?' 收尾':'')).join(' ｜ ')+
       (collectionMode()?'\n金 / 极 · 每种目标 '+cfg.goal+'\n'+progressText():'');
   }
@@ -667,13 +805,34 @@
     if (now.empty && now.buff===p.buff && !now.potatoMine)
       return act(p.slot,'plant',{cropId:id});
   }
+  // 成熟前只有常规施肥权限，成熟后只接受服务器明确给出的下一步。
+  function centerStep(p,plan) {
+    if (p.slot!==GMAX_CENTER || !p.buff || !cfg.useGold || !p.canFertilizeBase ||
+        isFruit(p) || p.canWater || p.canWeed || p.blocked || p.mutated || giant(p) ||
+        farm.player.buffGolden?.[p.slot]===0) return null;
+    const pct=Number(p.fertPct);
+    const first=Number(shopItem(ITEM.normal)?.yieldPct);
+    if (!(first>0) || !Number.isFinite(pct)) return null;
+    const id=pct===0?ITEM.normal:pct===first?ITEM.high:null;
+    if (!id || (plan && plan.seq[p.stageIndex]!==id)) return null;
+    if (needsWater() && wouldSkipStage(p,id)) return null;
+    return id;
+  }
+  async function advanceCenter(p,plan) {
+    const id=centerStep(p,plan);
+    if (id) return feed(p,id);
+  }
   async function feed(p,id,requireHint=false) {
     if (!id || !running || (id===ITEM.gold && !cfg.useGold)) return;
-    if (!await ensureTool(id)) return warnOnce('缺少'+itemName(id)+'，等待补货');
+    if (!await ensureTool(id,p.slot)) return warnOnce('缺少'+itemName(id)+'，等待补货');
     const now=farm.plots[p.slot];
     if (now.empty || giant(now) || now.blocked || now.cropId!==p.cropId ||
         now.stageIndex!==p.stageIndex || now.fertPct!==p.fertPct) return;
     if (requireHint ? String(now.gigantamaxNextFertilizerId)!==id : !now.canFertilizeBase) return;
+    if (requireHint && !GMAX_BLOCK.every(i=>{
+      const q=farm.plots[i];
+      return q.cropId===now.cropId && q.buff && !q.blocked && !giant(q) && isFruit(q);
+    })) return;
     return act(p.slot,'fertilize',{itemId:id});
   }
   async function reap(p) {
@@ -687,6 +846,8 @@
   }
   // 新组先备齐金色沤肥。已有非目标作物继续养护至采收，绝不铲掉。
   async function prepare(p,team) {
+    if(resting(p)) return;
+    const filler=hourly()?selected.fill.crop.id:(cfg.fillerCrop==='auto'?'cabbage':cfg.fillerCrop);
     if (p.potatoMine) return warnOnce('组内有土豆地雷，相关格暂停');
     if (p.canClear) return act(p.slot,'clear');
     if (p.blocked) return;
@@ -694,11 +855,15 @@
     if (p.empty) {
       if (team.drain || goldSoil(p)) return;
       if (p.buff) return sow(p,team.id); // 消耗旧的普通沤肥
-      return sow(p,cfg.fillerCrop==='auto'?'cabbage':cfg.fillerCrop);
+      return sow(p,filler);
     }
     if (!p.buff && p.canCompost && !team.drain &&
-        p.cropId===(cfg.fillerCrop==='auto'?'cabbage':cfg.fillerCrop)) return act(p.slot,'compost');
+        p.cropId===filler) return act(p.slot,'compost');
     if (await tend(p,!!p.buff)) return;
+    if (hourly() && !team.drain && !p.buff && p.cropId===filler && p.canFertilizeBase) {
+      const id=selected.fill.seq[p.stageIndex];
+      if(id && !wouldReachFruit(p,id) && !(needsWater() && wouldSkipStage(p,id))) return feed(p,id);
+    }
     if (team.drain || p.cropId!==team.id || !goldSoil(p) || p.mutated) return reap(p);
   }
   function triggerFert(p,othersReady) {
@@ -724,7 +889,7 @@
     if (g.drain) {
       for (const i of g.slots) if (running) await prepare(farm.plots[i],g);
       if (cells().every(p=>p.empty && !p.blocked)) {
-        g.id=null; g.drain=false; g.settle=0; g.lastHint=null; g.lastPct=null;
+        g.id=null; g.drain=false; g.settle=0; g.lastHint=null;
       }
       return;
     }
@@ -733,7 +898,18 @@
       const p=farm.plots[i];
       if (giant(p)) { g.drain=true; return; }
       if (!belongs(p)) await prepare(p,g);
-      else await tend(p);
+      else if (!await tend(p) && p.canFertilizeBase && !isFruit(p)) {
+        const mid=i===g.focus;
+        if (mid && kind==='max') {
+          await advanceCenter(p,hourly()?selected.center:null);
+          continue;
+        }
+        if (!hourly()) continue;
+        const id=(mid?selected.center:selected.main).seq[p.stageIndex];
+        if (!id || (needsWater() && wouldSkipStage(p,id))) continue;
+        if (id===ITEM.gold && !cells().every(q=>belongs(q) && (q.slot===g.focus || isFruit(q)))) continue;
+        await feed(p,id);
+      }
     }
     if (!running || cells().some(p=>p.potatoMine || p.blocked ||
         !(belongs(p) || (p.empty && goldSoil(p))))) return;
@@ -750,7 +926,7 @@
     }
     if (!running || !cells().every(belongs)) return;
     const focus=farm.plots[g.focus];
-    if (kind==='gold' && !focus.canWater && !focus.canWeed && !isFruit(focus)) {
+    if (!hourly() && kind==='gold' && !focus.canWater && !focus.canWeed && !isFruit(focus)) {
       const id=triggerFert(focus,outside().every(isFruit));
       if (id) {
         if (id===ITEM.gold && !cells().every(belongs)) return;
@@ -762,8 +938,8 @@
     if (kind==='max' && focus.gigantamaxNextFertilizerId) {
       const id=String(focus.gigantamaxNextFertilizerId);
       if (!recipeIds.includes(id)) throw Error('未知极巨化配方，停止操作');
-      if (g.lastHint===id && g.lastPct!==focus.fertPct) throw Error('配方未推进，已停止以防重复施肥');
-      if (await feed(focus,id,true)) { g.lastHint=id; g.lastPct=focus.fertPct; }
+      if (g.lastHint===id) throw Error('配方未推进，已停止以防重复施肥');
+      if (await feed(focus,id,true)) g.lastHint=id;
       g.settle=0;
       return;
     }
@@ -771,6 +947,7 @@
     if (++g.settle>=2) { g.drain=true; log(cropName(g.id)+'本轮未合并，采收后重试'); }
   }
   async function sidePlot(p) {
+    if(hourly()) return handlePlot(p,'single');
     if (p.potatoMine || p.blocked || giant(p)) return handlePlot(p,'single');
     // 侧格采用不同品种，防止跨组形成 2×2。
     const id=teams.some(g=>g.id==='cabbage')?'watermelon':'cabbage';
@@ -805,7 +982,7 @@
   };
   const disabledBatch=new Set();
   async function plannedActions(shortages=null) {
-    const before={teams,kind,centers:[...ownCenters],waiting};
+    const before={teams,kind,waiting};
     teams=teams.map(g=>({...g}));
     waiting=new Set(waiting);
     preview=new Map();
@@ -817,7 +994,6 @@
       preview=null;
       stockRequests=null;
       teams=before.teams; kind=before.kind; waiting=before.waiting;
-      ownCenters.clear(); for (const i of before.centers) ownCenters.add(i);
     }
   }
 
@@ -832,10 +1008,10 @@
       // 合并判定、金坷垃及配方格始终逐格检查。
       if (action==='fertilize' && (String(extra.itemId)===ITEM.gold || p.gigantamaxNextFertilizerId ||
           merging && slot===GMAX_CENTER ||
-          Object.hasOwn(recipes,cfg.mode) && teams.some(g=>g.focus===slot))) continue;
+          usesTeams() && teams.some(g=>g.focus===slot))) continue;
       if (action==='harvest' && (p.gigantamaxNextFertilizerId ||
           merging && GMAX_BLOCK.includes(slot) ||
-          Object.hasOwn(recipes,cfg.mode) && teams.some(g=>g.slots.includes(slot)))) continue;
+          usesTeams() && teams.some(g=>g.slots.includes(slot)))) continue;
       const key=[action,extra.cropId,extra.itemId].join('/');
       if (!groups.has(key)) groups.set(key,{action,extra,slots:[]});
       groups.get(key).slots.push(slot);
@@ -846,7 +1022,7 @@
       const field=batchRules[action][1];
       const eligible=farm.plots.filter(p=>p[field]);
       const available=action==='plant'?seedQty(g.extra.cropId):
-        action==='fertilize'?toolQty(g.extra.itemId)-(merging?1:0):Infinity;
+        action==='fertilize'?toolQty(g.extra.itemId)-reserveForCenter(g.extra.itemId,g.slots[0]):Infinity;
       if (available<2) continue;
       const slots=g.slots.sort((a,b)=>a-b).slice(0,available);
       if (whole || !scoped) {
@@ -899,10 +1075,6 @@
         if (action==='fertilize') return !p.canFertilizeBase || p.fertPct!==before[i].fertPct || p.stageIndex!==before[i].stageIndex;
         return !p[field];
       });
-      if (action==='plant' && cfg.mode==='profit' && merging && changed.includes(GMAX_CENTER)) {
-        if (before[GMAX_CENTER].buff) ownCenters.add(GMAX_CENTER);
-        else ownCenters.delete(GMAX_CENTER);
-      }
       stats.batches++; stats.actions+=changed.length;
       if (action==='harvest') stats.harvests+=changed.length;
       log('批量'+actionName(action,body)+' · '+changed.length+'/'+slots.length+' 格');
@@ -912,7 +1084,7 @@
   }
 
   async function runMode() {
-    if (Object.hasOwn(recipes,cfg.mode)) return recipeTick();
+    if (usesTeams()) return recipeTick();
     const order=[];
     if (merging) {
       order.push([GMAX_CENTER,'center']);
@@ -930,11 +1102,13 @@
     let delay=cfg.idleSec*1000;
     const elapsed=Math.max(0,now-observedAt);
     for (const p of farm.plots) {
+      if (hourly() && p.empty && resumeAt[p.slot]>now)
+        delay=Math.min(delay,Math.max(5000,resumeAt[p.slot]-now));
       if (collectionMode() && !teams.some(g=>g.slots.includes(p.slot))) continue;
       if (p.empty || p.blocked || giant(p) || p.stageIndex>=3 || !(p.remainRealMs>0)) continue;
       delay=Math.min(delay,Math.max(5000,p.remainRealMs-elapsed+1500));
     }
-    const settling=Object.hasOwn(recipes,cfg.mode) && teams.some(g=>g.drain||g.settle===1);
+    const settling=usesTeams() && teams.some(g=>g.drain||g.settle===1);
     if (changed || settling) delay=Math.min(delay,cfg.tickMs);
     return Math.ceil(delay);
   }
@@ -951,7 +1125,7 @@
       if (running) await runMode();
       if (running && stats.actions!==start) {
         quick=(await plannedActions()).length>0 ||
-          (Object.hasOwn(recipes,cfg.mode) && teams.some(g=>!g.id && teamTarget(g))) ||
+          (usesTeams() && teams.some(g=>!g.id && teamTarget(g))) ||
           (collectionMode() && !missing(kind).length);
       }
       showManualGuide();
@@ -998,6 +1172,19 @@
   }
   function renderStats() {
     if (!statBox) return;
+    const hint=panel.querySelector('#fsa-center');
+    hint.textContent='';
+    if (running && farm && (merging || (usesTeams() && kind==='max'))) {
+      const p=farm.plots[GMAX_CENTER];
+      const ripe=GMAX_BLOCK.filter(i=>isFruit(farm.plots[i]) && farm.plots[i].cropId===p.cropId).length;
+      const plan=hourly() || cfg.mode==='profit'?selected?.center:null;
+      const next=p.gigantamaxNextFertilizerId || centerStep(p,plan);
+      const reason=giant(p)?'已合并':p.empty || !p.buff?'准备沤肥或播种':
+        next?(toolQty(next)?'下一步 ':'缺少 ')+itemName(String(next)):
+        isFruit(p)?(ripe<9?'等外围结果':'等合并判定'):
+        p.canWater || p.canWeed?'先浇水除草':!p.canFertilizeBase?'本阶段已施肥':'等下一阶段或配方提示';
+      hint.textContent='6 号中心 · '+reason+' · 同种结果 '+ripe+'/9 · 施肥加成 '+(p.fertPct||0)+'%';
+    }
     const pl = farm?.player;
     statBox.textContent = `${running ? '运行中' : '已停止'} ｜ 资历 ${pl?.seniority ?? '-'} ｜ 操作 ${stats.actions} ｜ 采收 ${stats.harvests} ｜ 极巨化 ${stats.gmaxOk} ｜ 巨大化 ${stats.giant || 0} ｜ 购买 ${stats.buys} ｜ 错误 ${stats.errors}`;
   }
@@ -1008,7 +1195,7 @@
     panel.style.cssText = 'position:fixed;right:12px;bottom:12px;width:min(380px,96vw);max-height:90vh;overflow:auto;z-index:99999;background:#1e1f24;color:#eee;border:1px solid #555;border-radius:10px;font:12px/1.5 system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,.4)';
     panel.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #444;cursor:move" id="fsa-head">
-        <b>FS农场 · 动态休眠 v4.1</b>
+        <b>FS农场 · 手动回收 v4.2</b>
         <span><button id="fsa-toggle">开始</button> <button id="fsa-min">–</button></span>
       </div>
       <div id="fsa-body" style="padding:8px 10px">
@@ -1021,6 +1208,7 @@
           <label>模式</label>
           <select id="fsa-mode">
             <option value="profit">自动存粮 · 手动回收</option>
+            <option value="hourly">无税 · 每小时净利润最高</option>
             <option value="giantBest">巨大化优选 · 两组 2×2 + 4 单格</option>
             <option value="maxBest">极巨化优选 · 3×3 + 3 单格</option>
             <option value="collectGold">六种金巨大化 · 补缺</option>
@@ -1048,6 +1236,7 @@
           <span>短复查 <input id="fsa-tick" type="number" min="5000" step="500" style="width:60px"> ms，操作间 <input id="fsa-gap" type="number" min="800" step="50" style="width:55px"> ms</span>
         </div>
         <div id="fsa-schedule" style="color:#bdebd4">空闲时按生长时间唤醒 · 仅手动回收</div>
+        <div id="fsa-center" style="color:#ffdb93"></div>
         <div id="fsa-stat" style="margin:6px 0;color:#9fd">已停止</div>
         <div id="fsa-log" style="height:180px;overflow:auto;background:#111;border-radius:6px;padding:4px 6px;font-family:monospace;font-size:11px"></div>
       </div>`;
@@ -1083,7 +1272,7 @@
     bind('#fsa-mode', 'mode'); bind('#fsa-main', 'mainCrop'); bind('#fsa-filler', 'fillerCrop');
     bind('#fsa-goal','goal',v=>Math.max(1,Math.min(99,Math.trunc(Number(v)||1))));
     function modeTip() {
-      $('#fsa-tip').textContent=collectionMode()?'只操作收集区域，失败自动重试。需要金坷垃，自动购买开启时会持续消耗资历。':
+      $('#fsa-tip').textContent=hourly()?'比较单种、巨大化和极巨化。仅估算扣除成本后的税前货值，不自动回收。启用补货会持续消耗资历。':collectionMode()?'只操作收集区域，失败自动重试。需要金坷垃，自动购买开启时会持续消耗资历。':
         cfg.mode==='giantBest'?'黄黑地种大白菜，红地种西瓜。重点施肥在 1、12 号格。':
         cfg.mode==='maxBest'?'大白菜九宫格，外围不施肥，6 号格按服务器提示完成配方。':
         cfg.mode==='profit'?'按存粮成本选择作物，手动主作物设置不生效。':'使用手动主作物设置。';
@@ -1141,6 +1330,7 @@
         await acquireRunner();
         if (!running) return;
         failures=0; pauseMs=0; disabledBatch.clear();
+        selected=null; teams=[]; resumeAt.fill(0);
         activeLand = null;
         for (const k of Object.keys(exhausted)) delete exhausted[k];
         for (const [k,min] of Object.entries({tickMs:5000,actionGapMs:800,buyBatch:1,reserve:0}))
@@ -1160,20 +1350,22 @@
         }
         await loadFarm();
         if (!running) return;
-        ownCenters.clear();
+        waiting.clear();
         if (Object.hasOwn(recipes,cfg.mode)) {
           cfg.goal=Math.min(99,Math.max(1,Math.trunc(Number(cfg.goal)||1)));
           setupTeams();
           panel.querySelector('#fsa-results').textContent='';
           showRecipe();
         }
-        if (cfg.mode==='profit') {
+        if (cfg.mode==='profit' || hourly()) {
           calculatePlans();
           if (!selected || selected.net<=0) throw Error('无可验证的正净收益方案，未自动种植');
-          merging=!!selected.center;
+          merging=!hourly() && !!selected.center;
+          if(hourly() && selected.side) setupTeams();
         }
-        if (cfg.mode==='profit' && !cfg.autoBuy) log('自动购买已关，库存不足将影响方案执行',true);
-        const plan = Object.hasOwn(recipes,cfg.mode)?farm.land.name+' · '+recipes[cfg.mode]:
+        if ((cfg.mode==='profit'||hourly()) && !cfg.autoBuy) log('自动购买已关，库存不足将影响方案执行',true);
+        const plan = hourly()?farm.land.name+' · '+layoutsText[selected.strategy]+' · '+selected.main.crop.name+' · 预计 '+selected.net.toFixed(1)+' 资历/小时（税前）':
+          Object.hasOwn(recipes,cfg.mode)?farm.land.name+' · '+recipes[cfg.mode]:
           (cfg.mode==='profit'?farm.land.name+' · '+selected.main.crop.name:plans[activeLand]) + (merging ? ' · 九格极巨化' : ' · 全部单种');
         panel.querySelector('#fsa-plan').textContent = plan;
         log(plan);
