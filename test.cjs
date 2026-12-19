@@ -5,7 +5,9 @@ eval(code.slice(0,code.indexOf('  // 等页面加载完'))+`
 return (async()=>{
  cfg.mode='gmax'; userId='u'; running=true; cfg.actionGapMs=0
  let calls=[]
- act=async (slot,a,x)=>calls.push(x?.itemId||a)
+ const warnings=[]
+ log=(msg,warn)=>{if(warn)warnings.push(msg)}
+ act=async (slot,a,x)=>preview?false:calls.push(x?.itemId||a)
  boot={crops:[{id:'tomato',growMinutes:[30,30,30]}],shopItems:[{id:'29',growthMinutes:35}]}
  for(const key of Object.keys(plans)){
  activeLand=null
@@ -56,4 +58,64 @@ return (async()=>{
  await handlePlot(p,'center')
  assert.deepEqual(calls,['28','29','30'])
  console.log('Lemon center 8/9 -> 9/9, no duplicate, no premature gold OK')
+ resetRecipe('lemon')
+ calls=[]
+ farm.plots[0].stageIndex=2
+ Object.assign(p,{stageIndex:1,canHarvest:false,canFertilizeBase:false,gigantamaxNextFertilizerId:28})
+ await handlePlot(p,'center')
+ await handlePlot(p,'center')
+ assert.deepEqual(calls,['28'])
+ assert(warnings.some(s=>s.includes('不重复')))
+ p.gigantamaxNextFertilizerId=77
+ await handlePlot(p,'center')
+ assert(running)
+ p.gigantamaxNextFertilizerId='29'
+ farm.plots[0].mutated=true
+ await handlePlot(p,'center')
+ assert.equal(calls.length,1)
+ farm.plots[0].mutated=false
+ await handlePlot(p,'center')
+ assert.deepEqual(calls,['28','29'])
+ p.gigantamaxNextFertilizerId=28
+ await handlePlot(p,'center')
+ assert.equal(calls.length,2)
+ Object.assign(p,{stageIndex:3,canHarvest:true,gigantamaxNextFertilizerId:null})
+ farm.plots[0].stageIndex=3
+ for(let i=0;i<2;i++){
+   observeRecipe()
+   await plannedActions()
+   await handlePlot(p,'center')
+   await handlePlot(farm.plots[0],'outer')
+ }
+ assert.equal(recipeState.missing,2)
+ assert.equal(calls.length,2)
+ p.gigantamaxNextFertilizerId=30
+ observeRecipe()
+ await handlePlot(p,'center')
+ assert.deepEqual(calls,['28','29','30'])
+ p.gigantamaxNextFertilizerId=0
+ for(let i=0;i<3;i++)observeRecipe()
+ await handlePlot(p,'center')
+ assert.equal(calls.pop(),'harvest')
+ console.log('Early/repeated/unknown/delayed recipe and recovery OK')
+ assert.deepEqual(taxBudget({day:0,week:5000}),{day:1000,week:5000,room:1000})
+ assert.equal(taxBudget({day:1000,week:5000}).room,0)
+ assert.equal(taxBudget({day:100,week:10000}).room,0)
+ assert.equal(taxBudget({day:100,week:2,weekRate:99}).room,0)
+ assert.equal(taxBudget({configured:false}),null)
+ assert.equal(taxBudget({week:17}),null)
+ assert.equal(manualBatches(200,10,10,20),2)
+ assert.equal(manualBatches(200,10,10,9),0)
+ const guide={}
+ panel={querySelector:()=>guide}
+ boot={crops:[{id:'wheat',name:'小麦'}],shopItems:[{category:'FARM_RECYCLE',name:'麦',costText:'小麦 ×10',rewardSeniority:10}]}
+ farm.player.crops={wheat:100}
+ farm.tax={configured:true,day:980,week:9950,dayRate:50,weekRate:30}
+ showManualGuide()
+ for(const s of ['日 50% / 周 30%','日 80 / 周 50','最多 2 组'])assert(guide.textContent.includes(s),guide.textContent)
+ farm.tax.configured=false
+ showManualGuide()
+ assert(guide.textContent.includes('未启用'))
+ assert(!code.includes('/shop/recycle'))
+ console.log('Daily/weekly marginal tax, split at 99%, manual redemption OK')
 })()})();`)

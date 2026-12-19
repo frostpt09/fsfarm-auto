@@ -24,7 +24,7 @@ return (async()=>{
       for(const item of boot.shopItems)if(item.toolKind==='FERTILIZER')
         item.growthMinutes=item.rawGrowthMinutes*farm.land.fertilizerGrowthMultiplier
       farm.player.nextCompostMultiplier=3
-      farm.tax={effectiveRate:99,day:1000,week:5000}
+      farm.tax={configured:true,dayRate:99,weekRate:99,day:1000,week:10000}
       cfg.actionGapMs=1000
       selected=optimize(farm.land,true)
       assert.equal(selected.strategy,'max')
@@ -140,7 +140,7 @@ return (async()=>{
     for(let step=0;step<10000&&running;step++){
       elapsed++
       if(process.argv.includes('--batch')) await applyBatches()
-      await recipeTick()
+      await runMode()
       if(!collectionMode()&&won.length>=2)break
       for(const p of P)stage(p,speed*.5)
       for(const g of teams) if(kind==='max' && g.slots.every(i=>!P[i].empty&&isFruit(P[i])&&goldSoil(P[i])&&!giant(P[i])))

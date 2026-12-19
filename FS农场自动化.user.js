@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FS农场 自动极巨化
 // @namespace    fsfarm-auto
-// @version      4.3.0
+// @version      4.4.0
 // @homepageURL  https://github.com/yvesooi09/fsfarm-auto
 // @supportURL   https://github.com/yvesooi09/fsfarm-auto/issues
 // @downloadURL  https://raw.githubusercontent.com/yvesooi09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js
@@ -59,6 +59,9 @@
     if (running && cfg.mode==='hourly' && selected && farm && activeLand===farm.land.key)
       accountCycles(farm.plots,data.plots);
     farm = data;
+    const mid=data.plots[GMAX_CENTER];
+    if (recipeState.land!==key || mid.empty || !mid.buff || giant(mid) || mid.cropId!==recipeState.crop)
+      resetRecipe(mid.cropId);
     observedAt = Date.now();
     merging = cfg.mode==='profit' ? !!selected?.center : cfg.mode === 'gmax' && cfg.useGold && !!farm.player.hasGoldenHoe;
     if (farm.player.offlineMode) throw Error('请先关闭离线模式');
@@ -304,14 +307,22 @@
   }
 
   // 只读提示，不参与播种或采收决策。
-  function taxBudget() {
-    const t=farm.tax || {};
-    const day=Math.max(0,1000-Number(t.day||0));
-    const week=Math.max(0,5000-Number(t.week||0));
-    const rate=Math.max(Number(t.effectiveRate||0),Number(t.dayRate||0),Number(t.weekRate||0),
-      day===0 || week===0 ? 99 : 0);
-    const room=rate>=99 ? 0 : Math.min(day,week);
-    return {day,week,rate,room};
+  function taxBudget(t=farm.tax) {
+    if (!t || t.configured===false) return null;
+    const remaining=(used,limit,rate)=> {
+      if (Number(rate)>=99) return 0;
+      if (used==null || used==='' || !Number.isFinite(+used) || +used<0) return null;
+      return Math.max(0,limit-Number(used));
+    };
+    const day=remaining(t.day,1000,t.dayRate);
+    const week=remaining(t.week,10000,t.weekRate);
+    if (day===null || week===null) return null;
+    return {day,week,room:Math.min(day,week)};
+  }
+  function manualBatches(qty,units,reward,room) {
+    if (!(units>0 && reward>0)) return 0;
+    // 门槛本身仍在前一段，只有超出部分进入 99% 档。
+    return Math.min(Math.floor(qty/units),Math.floor(room/reward));
   }
   function warehouseValue() {
     let total=0;
@@ -330,12 +341,19 @@
   }
   function showManualGuide() {
     if (!panel || !boot || !farm) return;
-    const {day,week,rate,room}=taxBudget();
-    const lines=['手动回收 · 当前税率 '+rate+'% · 库存税前约 '+warehouseValue()+' 资历',
-      '距最高档 日 '+day+' / 周 '+week];
-    if (!room) lines.push('已在最高档，建议暂存。种植和采收继续。');
+    const budget=taxBudget(), t=farm.tax;
+    const gross=warehouseValue();
+    const lines=['手动回收 · 库存税前约 '+gross+' 资历'];
+    const rate=v=>v!=null && v!=='' && Number.isFinite(+v)?Number(v)+'%':'未知';
+    if (budget) lines.push('下一元边际税率 · 日 '+rate(t.dayRate)+' / 周 '+rate(t.weekRate),
+      '距 99% 档 · 日余 '+budget.day+' / 周余 '+budget.week+' 资历',
+      '日、周分别分段计税，取较高税额，不叠加。');
+    if (budget && gross>budget.room) lines.push('若全兑，进入 99% 档的税前部分 · 日 '+
+      Math.max(0,gross-budget.day)+' / 周 '+Math.max(0,gross-budget.week)+' 资历（勿相加）');
+    if (!budget) lines.push(t?.configured===false?'农税未启用':'税档数据不全，请核对游戏回收预览。');
+    else if (!budget.room) lines.push('下一元进入 99% 档，建议暂存。种植和采收继续。');
     else {
-      lines.push('以下每项单独估算，勿相加。兑换前核对税率。');
+      lines.push('以下各项单独估算，可避开 99% 档，仍可能缴税。勿相加。');
       for (const crop of boot.crops) {
         const qty=Number(farm.player.crops?.[crop.id]||0);
         if (!qty) continue;
@@ -343,8 +361,8 @@
           .sort((a,b)=>saleValue(crop,[b])-saleValue(crop,[a]))[0];
         if (!row) continue;
         const units=String(row.costText).split('+').reduce((n,s)=>n+Number(s.split('×')[1]),0);
-        const batches=Math.min(Math.floor(qty/units),Math.floor((room-1)/row.rewardSeniority));
-        lines.push(crop.name+' ×'+qty+' · '+row.name+' 最多 '+Math.max(0,batches)+' 组');
+        const batches=manualBatches(qty,units,row.rewardSeniority,budget.room);
+        lines.push(crop.name+' ×'+qty+' · '+row.name+' 最多 '+batches+' 组（税前 '+batches*row.rewardSeniority+'）');
       }
     }
     panel.querySelector('#fsa-guide').textContent=lines.join('\n');
@@ -630,15 +648,11 @@
     if (matching && filler && p.canCompost) return act(p.slot,'compost');
     if (p.canWater) return act(p.slot,'water');
     if (p.canWeed && !(matching && filler)) return act(p.slot,'weed');
+    if (center && role==='center' && isMain(p) && recipeHint(p)) return followRecipe(p);
     if (p.canHarvest) {
       if (center && isMain(p) && role!=='single' && farm.player.buffGolden?.[p.slot]!==0) {
         const block=gmaxBlockState();
-        if (block.recipePending && block.allFruit) {
-          if (role!=='center') return;
-          const id=String(p.gigantamaxNextFertilizerId);
-          if (!['28','29','30'].includes(id)) throw Error('配方变化，请检查');
-          return feed(p,id,true);
-        }
+        if (block.recipePending) return;
         if (!block.allFruit && (role==='center' || isMain(block.center))) return;
       }
       if (await act(p.slot,'harvest')) stats.harvests++;
@@ -667,7 +681,7 @@
     const allMain = cells.every(isMain);
     const allFruit = allMain && cells.every(isFruit);
     const center = farm.plots[GMAX_CENTER];
-    const recipePending = !!center.gigantamaxNextFertilizerId;
+    const recipePending = !!recipeHint(center) || (allFruit && recipeState.missing<3);
     return { allMain, allFruit, center, recipePending };
   }
 
@@ -716,15 +730,10 @@
 
     const blk = gmaxBlockState();
     if (role === 'center') {
-      const next = p.gigantamaxNextFertilizerId ? String(p.gigantamaxNextFertilizerId) : null;
-      if (next) {
-        if (!blk.allFruit || ![ITEM.normal, ITEM.high, ITEM.gold].includes(next)) return;
-
-        return feed(p,next,true);
-      }
+      if (recipeHint(p)) return followRecipe(p);
       if (!isFruit(p)) return advanceCenter(p);
       // 九格都结果了却没有配方 → 视为失败/不合格，正常采收
-      if (blk.allFruit && !p.gigantamaxNextFertilizerId && p.canHarvest) { if (await act(p.slot, 'harvest')) stats.harvests++; }
+      if (blk.allFruit && !blk.recipePending && p.canHarvest) { if (await act(p.slot, 'harvest')) stats.harvests++; }
       return;
     }
 
@@ -752,6 +761,47 @@
   const collectionMode = () => ['collectGold','collectMax','collectBoth'].includes(cfg.mode);
   const species = ['wheat','watermelon','tomato','cabbage','grape','lemon'];
   const recipeIds = [ITEM.normal,ITEM.high,ITEM.gold];
+  // 只按真实轮次计数，批量预演和同轮其他格的响应不能推进等待。
+  let recipeState={crop:null,last:null,missing:0,repeats:0};
+  function resetRecipe(crop) {
+    recipeState={land:activeLand,crop,last:null,missing:0,repeats:0};
+  }
+  function recipeHint(p) {
+    const id=p.gigantamaxNextFertilizerId;
+    return id && id!=='0'?String(id):null;
+  }
+  function observeRecipe() {
+    if (preview) return;
+    const p=farm.plots[GMAX_CENTER];
+    if (p.empty || !p.buff || giant(p) || p.cropId!==recipeState.crop) resetRecipe(p.cropId);
+    const id=recipeHint(p);
+    const ready=GMAX_BLOCK.every(i=>{
+      const q=farm.plots[i];
+      return q.cropId===p.cropId && q.buff && !giant(q) && isFruit(q);
+    });
+    recipeState.missing=ready && !id?recipeState.missing+1:0;
+    recipeState.repeats=id && id===recipeState.last?recipeState.repeats+1:0;
+  }
+  function recipeEligible(p,id) {
+    return p.slot===GMAX_CENTER && !p.canWater && !p.canWeed && recipeIds.includes(id) &&
+      recipeHint(p)===id && GMAX_BLOCK.every(i=>{
+        const q=farm.plots[i];
+        return !q.empty && q.cropId===p.cropId && q.buff && !q.blocked && !q.mutated &&
+          !q.potatoMine && !giant(q) && farm.player.buffGolden?.[i]!==0 &&
+          (id!==ITEM.gold || isFruit(q));
+      });
+  }
+  async function followRecipe(p) {
+    const id=recipeHint(p);
+    if (!recipeIds.includes(id)) return warnOnce('未知极巨化配方，暂停中心格并等待新提示');
+    if (!recipeEligible(p,id)) return;
+    if (recipeIds.indexOf(id)<=recipeIds.indexOf(recipeState.last))
+      return warnOnce('配方尚未推进，等待刷新，不重复施肥');
+    if (await feed(p,id,true) && !preview && !giant(farm.plots[GMAX_CENTER])) {
+      recipeState.last=id;
+      recipeState.missing=0;
+    }
+  }
   let teams=[], kind='', waiting=new Set();
   function statues(type,id) {
     const rows=type==='max'?farm.player.gigantamaxStatues:farm.player.statues;
@@ -820,6 +870,7 @@
     return id;
   }
   async function advanceCenter(p,plan) {
+    if (recipeState.last || recipeHint(p)) return;
     const id=centerStep(p,plan);
     if (id) return feed(p,id);
   }
@@ -829,11 +880,7 @@
     const now=farm.plots[p.slot];
     if (now.empty || giant(now) || now.blocked || now.cropId!==p.cropId ||
         now.stageIndex!==p.stageIndex || now.fertPct!==p.fertPct) return;
-    if (requireHint ? String(now.gigantamaxNextFertilizerId)!==id : !now.canFertilizeBase) return;
-    if (requireHint && !GMAX_BLOCK.every(i=>{
-      const q=farm.plots[i];
-      return q.cropId===now.cropId && q.buff && !q.blocked && !giant(q) && isFruit(q);
-    })) return;
+    if (requireHint ? !recipeEligible(now,id) : !now.canFertilizeBase || recipeHint(now)) return;
     return act(p.slot,'fertilize',{itemId:id});
   }
   async function reap(p) {
@@ -933,10 +980,12 @@
     const cells=()=>g.slots.map(i=>farm.plots[i]);
     const belongs=p=>!p.empty && !p.blocked && !p.mutated && !giant(p) && goldSoil(p) && p.cropId===g.id;
     if (cells().some(giant)) g.drain=true;
+    else if (kind==='max' && recipeHint(farm.plots[g.focus]) && cells().every(belongs)) g.drain=false;
     if (g.drain) {
       for (const i of g.slots) if (running) await prepare(farm.plots[i],g);
       if (cells().every(p=>p.empty && !p.blocked)) {
-        g.id=null; g.drain=false; g.settle=0; g.lastHint=null;
+        g.id=null; g.drain=false; g.settle=0;
+        if (!preview && kind==='max') resetRecipe(null);
       }
       return;
     }
@@ -948,7 +997,7 @@
       else if (!await tend(p) && p.canFertilizeBase && !isFruit(p)) {
         const mid=i===g.focus;
         if (mid && kind==='max') {
-          await advanceCenter(p,hourly()?selected.center:null);
+          if (!recipeHint(p)) await advanceCenter(p,hourly()?selected.center:null);
           continue;
         }
         if (collectionMode() && !mid) {
@@ -986,17 +1035,13 @@
         return;
       }
     }
-    if (!cells().every(isFruit)) { g.settle=0; return; }
-    if (kind==='max' && focus.gigantamaxNextFertilizerId) {
-      const id=String(focus.gigantamaxNextFertilizerId);
-      if (!recipeIds.includes(id)) throw Error('未知极巨化配方，停止操作');
-      if (g.lastHint===id) throw Error('配方未推进，已停止以防重复施肥');
-      if (await feed(focus,id,true)) g.lastHint=id;
+    if (kind==='max' && recipeHint(focus)) {
       g.settle=0;
-      return;
+      return followRecipe(focus);
     }
+    if (!cells().every(isFruit)) { g.settle=0; return; }
     // 等一次独立刷新，让服务器完成合并或失败后的二次判定。
-    if (++g.settle>=2) { g.drain=true; log(cropName(g.id)+'本轮未合并，采收后重试'); }
+    if (++g.settle>=(kind==='max'?3:2)) { g.drain=true; log(cropName(g.id)+'本轮未合并，采收后重试'); }
   }
   async function sidePlot(p) {
     if(hourly()) return handlePlot(p,'single');
@@ -1136,6 +1181,7 @@
   }
 
   async function runMode() {
+    if (merging || (usesTeams() && kind==='max')) observeRecipe();
     if (usesTeams()) return recipeTick();
     const order=[];
     if (merging) {
@@ -1160,7 +1206,9 @@
       if (p.empty || p.blocked || giant(p) || p.stageIndex>=3 || !(p.remainRealMs>0)) continue;
       delay=Math.min(delay,Math.max(5000,p.remainRealMs-elapsed+1500));
     }
-    const settling=usesTeams() && teams.some(g=>g.drain||g.settle===1);
+    const settling=usesTeams() && teams.some(g=>g.drain||g.settle>0) ||
+      (merging || (usesTeams() && kind==='max')) &&
+      (recipeState.missing>0 && recipeState.missing<3 || recipeState.repeats>0 && recipeState.repeats<3);
     if (changed || settling) delay=Math.min(delay,cfg.tickMs);
     return Math.ceil(delay);
   }
@@ -1230,8 +1278,13 @@
       const p=farm.plots[GMAX_CENTER];
       const ripe=GMAX_BLOCK.filter(i=>isFruit(farm.plots[i]) && farm.plots[i].cropId===p.cropId).length;
       const plan=hourly() || cfg.mode==='profit'?selected?.center:null;
-      const next=p.gigantamaxNextFertilizerId || centerStep(p,plan);
+      const requested=recipeHint(p);
+      const next=requested || centerStep(p,plan);
       const reason=giant(p)?'已合并':p.empty || !p.buff?'准备沤肥或播种':
+        requested && !recipeIds.includes(requested)?'未知配方，等新提示':
+        requested && recipeIds.indexOf(requested)<=recipeIds.indexOf(recipeState.last)?'已施肥，等配方推进':
+        requested===ITEM.gold && ripe<9?'等九格结果再用金坷垃':
+        requested && !recipeEligible(p,requested)?'等九格同种、沤肥及照料完成':
         next?(toolQty(next)?'下一步 ':'缺少 ')+itemName(String(next)):
         isFruit(p)?(ripe<9?'等外围结果':'等合并判定'):
         p.canWater || p.canWeed?'先浇水除草':!p.canFertilizeBase?'本阶段已施肥':'等下一阶段或配方提示';
@@ -1247,7 +1300,7 @@
     panel.style.cssText = 'position:fixed;right:12px;bottom:12px;width:min(380px,96vw);max-height:90vh;overflow:auto;z-index:99999;background:#1e1f24;color:#eee;border:1px solid #555;border-radius:10px;font:12px/1.5 system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,.4)';
     panel.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #444;cursor:move" id="fsa-head">
-        <b>FS农场 · 手动回收 v4.3</b>
+        <b>FS农场 · 手动回收 v4.4</b>
         <span><button id="fsa-toggle">开始</button> <button id="fsa-min">–</button></span>
       </div>
       <div id="fsa-body" style="padding:8px 10px">
@@ -1382,7 +1435,7 @@
         await acquireRunner();
         if (!running) return;
         failures=0; pauseMs=0; disabledBatch.clear();
-        selected=null; teams=[]; resumeAt.fill(0);
+        selected=null; teams=[]; resumeAt.fill(0); resetRecipe(null);
         activeLand = null;
         for (const k of Object.keys(exhausted)) delete exhausted[k];
         for (const [k,min] of Object.entries({tickMs:5000,actionGapMs:800,buyBatch:1,reserve:0}))
