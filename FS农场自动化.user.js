@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FS农场 自动极巨化
 // @namespace    fsfarm-auto
-// @version      4.2.0
+// @version      4.3.0
 // @homepageURL  https://github.com/yvesooi09/fsfarm-auto
 // @supportURL   https://github.com/yvesooi09/fsfarm-auto/issues
 // @downloadURL  https://raw.githubusercontent.com/yvesooi09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js
@@ -207,7 +207,8 @@
   }
 
   function reserveForCenter(id,slot) {
-    if (slot===GMAX_CENTER || !(merging || (usesTeams() && kind==='max'))) return 0;
+    if (!(merging || (usesTeams() && kind==='max'))) return 0;
+    if (slot===GMAX_CENTER && (!collectionMode() || farm.plots[slot]?.buff)) return 0;
     return [ITEM.normal,ITEM.high].includes(String(id))?1:0;
   }
   async function ensureTool(id,slot=GMAX_CENTER) {
@@ -844,10 +845,54 @@
     if (weed && p.canWeed) { await act(p.slot,'weed'); return true; }
     return false;
   }
+  // 收集模式按实际进度选择最快的安全催熟方案。商店已折算黑土地倍率。
+  function collectionFiller() {
+    if (cfg.fillerCrop!=='auto') return cfg.fillerCrop;
+    const preferred=activeLand==='black_land'?'cabbage':'wheat';
+    const alternatives=[preferred,'cabbage','wheat','watermelon'];
+    return alternatives.find(id=>seedQty(id)>0 || (cfg.autoBuy && SEED_ITEM[id] &&
+      !isExhausted(SEED_ITEM[id]) && shopItem(SEED_ITEM[id])?.stock!==0)) || preferred;
+  }
+  function boostChoices(p,filler) {
+    if (!collectionMode() || !p.canFertilizeBase || p.empty || p.blocked || p.potatoMine ||
+        p.mutated || giant(p) || p.canWater || isFruit(p) || p.gigantamaxNextFertilizerId ||
+        (filler && (p.buff || p.canCompost || p.stageIndex>=2)) ||
+        (!filler && (p.canWeed || !goldSoil(p) || teams.some(g=>g.focus===p.slot)))) return [];
+    const crop=boot.crops.find(c=>c.id===p.cropId);
+    const remain=Number(p.remainRealMs)/60000*Number(farm.land.growthSpeedMultiplier);
+    if (!crop || !(remain>0)) return [];
+    const goal=remain+crop.growMinutes.slice(p.stageIndex+1,filler?2:3).reduce((a,b)=>a+Number(b),0);
+    const options=[];
+    for (const id of [ITEM.normal,ITEM.stanley,ITEM.high]) {
+      if (id===ITEM.stanley && activeLand!=='red_land') continue;
+      const item=shopItem(id);
+      const minutes=Number(item?.effectiveGrowthMinutes??item?.growthMinutes);
+      if (!(minutes>0) || item.landLocked || (filler && wouldReachFruit(p,id)) ||
+          (needsWater() && wouldSkipStage(p,id))) continue;
+      const owned=toolQty(id)>reserveForCenter(id,p.slot);
+      if (!owned && (!cfg.autoBuy || isExhausted(id) || !item.enabled || item.stock===0)) continue;
+      options.push({id,save:Math.min(minutes,goal),owned,price:Number(item.price)||0});
+    }
+    return options.sort((a,b)=>b.save-a.save || Number(b.owned)-Number(a.owned) || a.price-b.price);
+  }
+  async function boostCollection(p,filler) {
+    for (const {id} of boostChoices(p,filler)) {
+      if (!running) return;
+      if (!await ensureTool(id,p.slot)) {
+        if (preview && stockRequests?.has(id)) return;
+        continue;
+      }
+      const now=farm.plots[p.slot];
+      if (now.cropId!==p.cropId || now.stageIndex!==p.stageIndex ||
+          !boostChoices(now,filler).some(q=>q.id===id)) return;
+      return feed(now,id);
+    }
+  }
   // 新组先备齐金色沤肥。已有非目标作物继续养护至采收，绝不铲掉。
   async function prepare(p,team) {
     if(resting(p)) return;
-    const filler=hourly()?selected.fill.crop.id:(cfg.fillerCrop==='auto'?'cabbage':cfg.fillerCrop);
+    const filler=hourly()?selected.fill.crop.id:collectionMode()?
+      collectionFiller():(cfg.fillerCrop==='auto'?'cabbage':cfg.fillerCrop);
     if (p.potatoMine) return warnOnce('组内有土豆地雷，相关格暂停');
     if (p.canClear) return act(p.slot,'clear');
     if (p.blocked) return;
@@ -857,9 +902,11 @@
       if (p.buff) return sow(p,team.id); // 消耗旧的普通沤肥
       return sow(p,filler);
     }
-    if (!p.buff && p.canCompost && !team.drain &&
-        p.cropId===filler) return act(p.slot,'compost');
+    const isFiller=!p.buff && !team.drain && (p.cropId===filler ||
+      (collectionMode() && cfg.fillerCrop==='auto' && ['wheat','cabbage','watermelon'].includes(p.cropId)));
+    if (isFiller && p.canCompost) return act(p.slot,'compost');
     if (await tend(p,!!p.buff)) return;
+    if (collectionMode() && isFiller && !isFruit(p)) return boostCollection(p,true);
     if (hourly() && !team.drain && !p.buff && p.cropId===filler && p.canFertilizeBase) {
       const id=selected.fill.seq[p.stageIndex];
       if(id && !wouldReachFruit(p,id) && !(needsWater() && wouldSkipStage(p,id))) return feed(p,id);
@@ -902,6 +949,11 @@
         const mid=i===g.focus;
         if (mid && kind==='max') {
           await advanceCenter(p,hourly()?selected.center:null);
+          continue;
+        }
+        if (collectionMode() && !mid) {
+          // 九格同种且沤肥就绪后再催熟，避免外围先被拆成 2×2。
+          if (kind==='gold' || cells().every(belongs)) await boostCollection(p,false);
           continue;
         }
         if (!hourly()) continue;
@@ -1195,7 +1247,7 @@
     panel.style.cssText = 'position:fixed;right:12px;bottom:12px;width:min(380px,96vw);max-height:90vh;overflow:auto;z-index:99999;background:#1e1f24;color:#eee;border:1px solid #555;border-radius:10px;font:12px/1.5 system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,.4)';
     panel.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #444;cursor:move" id="fsa-head">
-        <b>FS农场 · 手动回收 v4.2</b>
+        <b>FS农场 · 手动回收 v4.3</b>
         <span><button id="fsa-toggle">开始</button> <button id="fsa-min">–</button></span>
       </div>
       <div id="fsa-body" style="padding:8px 10px">
@@ -1272,7 +1324,7 @@
     bind('#fsa-mode', 'mode'); bind('#fsa-main', 'mainCrop'); bind('#fsa-filler', 'fillerCrop');
     bind('#fsa-goal','goal',v=>Math.max(1,Math.min(99,Math.trunc(Number(v)||1))));
     function modeTip() {
-      $('#fsa-tip').textContent=hourly()?'比较单种、巨大化和极巨化。仅估算扣除成本后的税前货值，不自动回收。启用补货会持续消耗资历。':collectionMode()?'只操作收集区域，失败自动重试。需要金坷垃，自动购买开启时会持续消耗资历。':
+      $('#fsa-tip').textContent=hourly()?'比较单种、巨大化和极巨化。仅估算扣除成本后的税前货值，不自动回收。启用补货会持续消耗资历。':collectionMode()?'收集加速 · 沤肥和外围自动施肥，金坷垃只用于配方。失败重试，开启补货会持续消耗资历。':
         cfg.mode==='giantBest'?'黄黑地种大白菜，红地种西瓜。重点施肥在 1、12 号格。':
         cfg.mode==='maxBest'?'大白菜九宫格，外围不施肥，6 号格按服务器提示完成配方。':
         cfg.mode==='profit'?'按存粮成本选择作物，手动主作物设置不生效。':'使用手动主作物设置。';

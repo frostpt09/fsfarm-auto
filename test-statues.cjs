@@ -47,7 +47,7 @@ return (async()=>{
       resumeAt.fill(0)
     }
     setupTeams()
-    let fails=0
+    let fails=0, compostBoosts=0, outerBoosts=0, elapsed=0
     function stage(p,work=0){
       if(p.empty||giant(p)||p.stageIndex===3) return
       p.left-=work
@@ -89,6 +89,17 @@ return (async()=>{
           if(p.buff && g && slot===g.focus && kind==='max')assert.equal(id,recipeIds[p.events.length])
           if(!p.buff)assert.equal(id,(g?selected:selected.side).fill.seq[p.stageIndex])
           used.push(id)
+        }else if(collectionMode() && g && (!p.buff || slot!==g.focus)){
+          assert.notEqual(id,'30')
+          assert(red || id!=='50')
+          assert(p.canFertilizeBase)
+          if(!p.buff){
+            assert(!wouldReachFruit(p,id))
+            compostBoosts++
+          }else{
+            if(kind==='max') assert(g.slots.every(i=>P[i].buff&&!P[i].empty&&P[i].cropId===p.cropId))
+            outerBoosts++
+          }
         }else if(g){
           assert.equal(g.focus,slot)
           if(kind==='max') assert.equal(isFruit(p)?p.gigantamaxNextFertilizerId:recipeIds[p.events.length],id)
@@ -127,6 +138,7 @@ return (async()=>{
       userId='u';farm.player.id=userId;farm.player.land=key
     }
     for(let step=0;step<10000&&running;step++){
+      elapsed++
       if(process.argv.includes('--batch')) await applyBatches()
       await recipeTick()
       if(!collectionMode()&&won.length>=2)break
@@ -136,6 +148,7 @@ return (async()=>{
     }
     assert(won.length>=2,JSON.stringify({key,mode,won,used:used.slice(0,10),teams}))
     if(collectionMode()){
+      assert(compostBoosts>0 && outerBoosts>0)
       assert(stopped)
       assert.equal(won.length,mode==='collectBoth'?12:6)
       assert.equal(new Set(won.map(x=>x.join())).size,won.length)
@@ -145,7 +158,7 @@ return (async()=>{
       assert(used.includes(red?'50':black?'29':'28'))
       assert(used.includes('30'))
     }
-    console.log(key,mode,won.length,'OK')
+    console.log(key,mode,won.length,'OK',elapsed,compostBoosts,outerBoosts)
   }
   cfg.mode='collectBoth';cfg.goal=3
   assert(missing('max').length===6)
@@ -162,6 +175,18 @@ return (async()=>{
   teams[0].id=teamTarget(teams[0])
   assert.equal(teams[0].id,'grape')
   assert.equal(teamTarget(teams[1]),'lemon')
+  cfg.mode='collectMax'
+  setupTeams()
+  cfg.autoBuy=false
+  farm.player.tools={28:1,29:1,30:100}
+  const spare={slot:0,cropId:'cabbage',buff:true,stageIndex:0,remainRealMs:2400000,canFertilizeBase:true}
+  farm.player.buffGolden.fill(1)
+  assert.equal(boostChoices(spare,false).length,0)
+  assert.equal(boostChoices({...spare,slot:5,buff:false},true).length,0)
+  farm.player.tools[29]=2
+  assert.equal(boostChoices(spare,false)[0].id,'29')
+  assert.equal(boostChoices({...spare,slot:5},false).length,0)
+  cfg.mode='collectBoth'
   cfg.goal=3
   assert(!missing('gold').includes('tomato'))
   assert(!missing('max').includes('tomato'))
