@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         FS农场 自动极巨化
 // @namespace    fsfarm-auto
-// @version      6.2.0
+// @version      6.2.1
 // @author       yvesooi09
-// @homepageURL  https://github.com/yvesooi09/fsfarm-auto
-// @supportURL   https://github.com/yvesooi09/fsfarm-auto/issues
-// @downloadURL  https://raw.githubusercontent.com/yvesooi09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js
-// @updateURL    https://raw.githubusercontent.com/yvesooi09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js
+// @homepageURL  https://github.com/frostpt09/fsfarm-auto
+// @supportURL   https://github.com/frostpt09/fsfarm-auto/issues
+// @downloadURL  https://raw.githubusercontent.com/frostpt09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js
+// @updateURL    https://raw.githubusercontent.com/frostpt09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js
 // @description  FS生产大队网页版：适配新版商店订单、助农资金、堆肥桶、配方书批量开工与主/后院花坛；支持科技树补种、种植规划、后院和作坊管理，手动回收。
 // @match        https://fs.achenyan.xyz/FSfarm/*
 // @exclude      https://fs.achenyan.xyz/FSfarm/doudizhu*
@@ -3218,7 +3218,7 @@
     panel.style.cssText = 'position:fixed;right:12px;bottom:12px;width:min(380px,96vw);max-height:90vh;overflow:auto;z-index:99999;background:#1e1f24;color:#eee;border:1px solid #555;border-radius:10px;font:12px/1.5 system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,.4)';
     panel.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #444;cursor:move" id="fsa-head">
-        <b>FS农场 · 手动回收 v6.2.0</b>
+        <b>FS农场 · 手动回收 v6.2.1</b>
         <span><button id="fsa-toggle">开始</button> <button id="fsa-min">–</button></span>
       </div>
       <div id="fsa-body" style="padding:8px 10px">

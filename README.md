@@ -2,9 +2,9 @@
 
 适用于 [FS 生产大队网页版](https://fs.achenyan.xyz/FSfarm/) 的非官方用户脚本。支持黄、红、黑三种土地。采收的作物进入仓库，**回收兑换由你手动完成**。
 
-## v6.2.0
+## v6.2.1
 
-[安装或更新 FS 农场自动化](https://raw.githubusercontent.com/yvesooi09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js)
+[安装或更新 FS 农场自动化](https://raw.githubusercontent.com/frostpt09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js)
 
 在工坊刷新已解锁物品，选择目标，点击「联动大农田补种和加工」，检查备料批数和购买设置后开始。也可以同时启用大农田的配方种植和工坊的指定制作。指定物品优先于原先手填的菜名。备料批数是循环维持的批量，达到后会继续生产，直到手动停止。
 
@@ -129,7 +129,7 @@ v5.1.3 集中修复了以下问题：
 ## 安装与启动
 
 1. 在浏览器安装 [Tampermonkey](https://www.tampermonkey.net/)。
-2. 点击 [安装 FS 农场自动化](https://raw.githubusercontent.com/yvesooi09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js)，在脚本管理器中核对并确认安装。已有旧版本时请避免同时启用两份脚本。
+2. 点击 [安装 FS 农场自动化](https://raw.githubusercontent.com/frostpt09/fsfarm-auto/main/FS%E5%86%9C%E5%9C%BA%E8%87%AA%E5%8A%A8%E5%8C%96.user.js)，在脚本管理器中核对并确认安装。已有旧版本时请避免同时启用两份脚本。
 3. 打开或刷新农场，登录后勾选需要的模块。自动存粮可先点「刷新库存与三地测算」。需要更改设置时先停止。
 
 **自动购买默认关闭。** 开启后脚本可花费游戏中的资历补货，请设置保留资历并留意余额。允许使用金坷垃时会消耗已有库存。雕像收集失败会重试，可能持续消耗种子和肥料。
