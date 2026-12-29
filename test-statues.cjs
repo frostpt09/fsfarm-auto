@@ -7,7 +7,8 @@ return (async()=>{
   log=()=>{}
   let stopped=false
   toggle=async()=>{running=false;stopped=true}
-  const durations=[[30,30,30],[30,30,10],[30,30,5],[20,20,20],[60,30,15],[15,60,30]]
+  const durations=[[30,30,30],[30,30,10],[30,30,5],[20,20,20],[60,30,15],[15,60,30],
+    [30,30,30],[30,30,30],[30,30,30],[30,30,30]]
   const empty=slot=>({slot,empty:true,buff:false})
   const rates=process.argv.includes('--hourly')
   for(const key of Object.keys(plans)) for(const mode of rates?['hourly']:Object.keys(recipes)){
@@ -19,7 +20,7 @@ return (async()=>{
     const P=farm.plots,B=farm.player.buffGolden, used=[],won=[], touched=new Set()
     if(rates){
       boot=require('./calculate.cjs')()
-      Object.assign(SEED_ITEM,boot.seeds)
+      Object.assign(SEED_ITEM,boot.seeds);for(const c of boot.crops)farm.player.seeds[c.id]=1000
       farm.land=boot.lands.find(l=>l.key===key)
       for(const item of boot.shopItems)if(item.toolKind==='FERTILIZER')
         item.growthMinutes=item.rawGrowthMinutes*farm.land.fertilizerGrowthMultiplier
@@ -27,7 +28,7 @@ return (async()=>{
       farm.tax={configured:true,dayRate:99,weekRate:99,day:1000,week:10000}
       cfg.actionGapMs=1000
       selected=optimize(farm.land,true)
-      assert.equal(selected.strategy,'max')
+      assert.equal(selected.strategy,black?'max':'gold')
       for(const r of Object.values(selected.rows)){
         assert(r.net<=selected.net)
         assert(Math.abs(r.gross-r.cost-r.net)<1e-6)
@@ -41,7 +42,7 @@ return (async()=>{
           assert(used<=item.perUserLimit+grant/24+1e-6)
         })
       }
-      if(process.argv.includes('--gold')) selected=selected.rows.gold
+      selected=process.argv.includes('--gold')?selected.rows.gold:selected.rows.max
       assert(!selected.main.seq.includes('30'))
       assert.notEqual(selected.main.crop.id,selected.side.main.crop.id)
       resumeAt.fill(0)
@@ -54,7 +55,7 @@ return (async()=>{
       const start=p.stageIndex
       while(p.left<=0 && p.stageIndex<3){
         p.stageIndex++
-        p.left+=durations[species.indexOf(p.cropId)][p.stageIndex]||0
+        p.left+=boot.crops.find(c=>c.id===p.cropId).growMinutes[p.stageIndex]||0
       }
       if(start!==p.stageIndex||work===0){
         p.canWater=!red&&p.stageIndex<3;p.canWeed=p.canWater;p.canFertilizeBase=p.stageIndex<3
@@ -68,7 +69,7 @@ return (async()=>{
       assert(['plant','water','weed','fertilize','compost','harvest'].includes(a))
       if(a==='plant'){
         assert(p.empty)
-        Object.assign(p,{empty:false,cropId:x.cropId,stageIndex:0,left:durations[species.indexOf(x.cropId)][0],fertPct:0,events:[]});stage(p)
+        Object.assign(p,{empty:false,cropId:x.cropId,stageIndex:0,left:boot.crops.find(c=>c.id===x.cropId).growMinutes[0],fertPct:0,events:[]});stage(p)
       }else if(a==='water') p.canWater=false
       else if(a==='weed') p.canWeed=false
       else if(a==='compost'){assert(p.canCompost);P[slot]={...empty(slot),buff:true};B[slot]=1}
@@ -150,7 +151,7 @@ return (async()=>{
     if(collectionMode()){
       assert(compostBoosts>0 && outerBoosts>0)
       assert(stopped)
-      assert.equal(won.length,mode==='collectBoth'?12:6)
+      assert.equal(won.length,mode==='collectBoth'?20:10)
       assert.equal(new Set(won.map(x=>x.join())).size,won.length)
       if(mode!=='collectBoth')assert([...touched].every(i=>teams.some(g=>g.slots.includes(i))))
     }
@@ -161,15 +162,15 @@ return (async()=>{
     console.log(key,mode,won.length,'OK',elapsed,compostBoosts,outerBoosts)
   }
   cfg.mode='collectBoth';cfg.goal=3
-  assert(missing('max').length===6)
+  assert(missing('max').length===10)
   farm.player.statues=species.slice(0,4).map(key=>({key,quantity:key==='tomato'?4:1}))
   farm.player.gigantamaxStatues=species.slice(0,4).map(key=>({key,quantity:key==='tomato'?11:1}))
   cfg.goal=1
   setupTeams()
   assert.equal(kind,'max')
   assert.equal(teamTarget(teams[0]),'grape')
-  assert.deepEqual(missing('gold'),['grape','lemon'])
-  farm.player.gigantamaxStatues.push(...['grape','lemon'].map(key=>({key,quantity:1})))
+  assert.deepEqual(missing('gold'),species.slice(4))
+  farm.player.gigantamaxStatues.push(...species.slice(4).map(key=>({key,quantity:1})))
   setupTeams()
   assert.equal(kind,'gold')
   teams[0].id=teamTarget(teams[0])

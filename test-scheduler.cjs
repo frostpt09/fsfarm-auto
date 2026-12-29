@@ -15,7 +15,7 @@ return (async()=>{
   renderStats=()=>{}
   refreshPageUI=async()=>{}
   showManualGuide=()=>{}
-  userId='x';running=true;cfg.mode='single';cfg.actionGapMs=0
+  userId='x';running=true;cfg.mode='single';cfg.mainCrop='tomato';cfg.actionGapMs=0
   scoped=true
   const tools=Object.values(batchRules).map(x=>x[0])
   const empty=slot=>({slot,empty:true,buff:true})

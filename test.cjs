@@ -3,7 +3,7 @@ const code = require('fs').readFileSync('FS农场自动化.user.js','utf8')
 const localStorage={getItem:()=>null}
 eval(code.slice(0,code.indexOf('  // 等页面加载完'))+`
 return (async()=>{
- cfg.mode='gmax'; userId='u'; running=true; cfg.actionGapMs=0
+ cfg.mode='gmax';cfg.mainCrop='tomato'; userId='u'; running=true; cfg.actionGapMs=0
  let calls=[]
  const warnings=[]
  log=(msg,warn)=>{if(warn)warnings.push(msg)}
@@ -98,9 +98,9 @@ return (async()=>{
  await handlePlot(p,'center')
  assert.equal(calls.pop(),'harvest')
  console.log('Early/repeated/unknown/delayed recipe and recovery OK')
- assert.deepEqual(taxBudget({day:0,week:5000}),{day:1000,week:5000,room:1000})
- assert.equal(taxBudget({day:1000,week:5000}).room,0)
- assert.equal(taxBudget({day:100,week:10000}).room,0)
+ assert.deepEqual(taxBudget({day:0,week:5000}),{day:15000,week:55000,room:15000})
+ assert.equal(taxBudget({day:15000,week:5000}).room,0)
+ assert.equal(taxBudget({day:100,week:60000}).room,0)
  assert.equal(taxBudget({day:100,week:2,weekRate:99}).room,0)
  assert.equal(taxBudget({configured:false}),null)
  assert.equal(taxBudget({week:17}),null)
@@ -110,7 +110,7 @@ return (async()=>{
  panel={querySelector:()=>guide}
  boot={crops:[{id:'wheat',name:'小麦'}],shopItems:[{category:'FARM_RECYCLE',name:'麦',costText:'小麦 ×10',rewardSeniority:10}]}
  farm.player.crops={wheat:100}
- farm.tax={configured:true,day:980,week:9950,dayRate:50,weekRate:30}
+ farm.tax={configured:true,day:14980,week:59950,dayRate:50,weekRate:30}
  showManualGuide()
  for(const s of ['日 50% / 周 30%','日 80 / 周 50','最多 2 组'])assert(guide.textContent.includes(s),guide.textContent)
  farm.tax.configured=false
@@ -118,4 +118,42 @@ return (async()=>{
  assert(guide.textContent.includes('未启用'))
  assert(!code.includes('/shop/recycle'))
  console.log('Daily/weekly marginal tax, split at 99%, manual redemption OK')
+ const black={key:'black_land',fertilizerGrowthMultiplier:0.25,shopDiscountPct:0}
+ farm.land=black
+ const tool={price:4,originalPrice:10,rawGrowthMinutes:60,effectiveGrowthMinutes:20}
+ assert.deepEqual(materialQuote(tool,black),{price:4,minutes:20})
+ assert.equal(materialQuote(tool,{key:'yellow_land',fertilizerGrowthMultiplier:1}).minutes,80)
+ assert.equal(materialQuote({...tool,price:0,techFree:true},black).price,0)
+ assert(!techFree({price:0}))
+ assert(!techFree({techFree:true,price:0,jishiPrice:1}))
+ const freeItem={id:'28',name:'普通肥',enabled:true,price:0,stock:2,techFree:true}
+ boot.shopItems=[freeItem,{id:'29',price:0,enabled:true}]
+ cfg.autoBuy=true
+ api=async(path,body)=>{
+   assert.equal(path,'/FSfarm/api/shop/buy')
+   assert.equal(body.quantity,2)
+   return {farm}
+ }
+ activeLand=null
+ farm.player.land=black.key
+ assert.equal(await buy('29',5),false)
+ assert.equal(await buy('28',5),true)
+ calls=[]
+ const repeat={slot:3,longTerm:true,longTermCount:1,longTermRemaining:5,canCompost:true,stageIndex:2,canWater:true}
+ await handlePlot(repeat,'single')
+ await prepare({...repeat,canWater:false,canWeed:true},{id:'wheat',drain:true})
+ await sidePlot({...repeat,canWater:false,stageIndex:3,canHarvest:true})
+ assert.deepEqual(calls,['water','weed','harvest'])
+ resetRecipe('lemon')
+ recipeState.last='29'
+ const changed=structuredClone(farm)
+ changed.plots[0]={slot:0,empty:true}
+ acceptFarm(changed)
+ assert.equal(recipeState.last,null)
+ assert.equal(sameRecipeGroup(changed.plots[5]),false)
+ changed.plots[0]={slot:0,cropId:'lemon',buff:true,buffPct:100,stageIndex:0}
+ assert.equal(sameRecipeGroup(changed.plots[5]),false)
+ changed.plots[0].buffPct=200
+ assert.equal(sameRecipeGroup(changed.plots[5]),true)
+ console.log('v2.1 technology, stock, regrowth and replacement OK')
 })()})();`)

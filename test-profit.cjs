@@ -22,6 +22,11 @@ return (async()=>{
    acceptFarm(data)
    selected=optimize(land)
    assert.equal(selected.main.crop.id,'tomato')
+   cfg.mainCrop='wheat'
+   assert.equal(optimize(land).main.crop.id,'wheat')
+   cfg.mainCrop='missing'
+   assert.equal(optimize(land),null)
+   cfg.mainCrop='auto'
    assert(selected.net>0)
    if(key!=='red_land') assert(!selected.main.seq.includes('50'))
    let request
