@@ -1,5 +1,5 @@
 const fs=require('fs'),assert=require('node:assert/strict')
-const localStorage={getItem:()=>null,setItem(){}}
+const store=new Map(),localStorage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)}
 const code=fs.readFileSync('FS农场自动化.user.js','utf8')
 eval(code.slice(0,code.indexOf('  // 等页面加载完'))+`
 return (async()=>{
@@ -83,8 +83,14 @@ return (async()=>{
  farm.player.crops.a=3
  assert.equal(workshopOrders(w,{recipe:r.name}).length,1)
  assert.equal(warehouseValue(),20)
- const y={inventory:{chicken:1},animals:[1,2,5,6].map(slot=>({slot,isMidpart:slot!==2,adult:true}))}
- assert.deepEqual(yardOrders(y,{breed:true})[0][1],{action:'take_out',slot:2})
+ const breeding={breed:true,chicken:true,feed:'小麦'}
+ const feedOptions=[{name:'小麦',source:'crop',quantity:13,cropId:1,staple:true}]
+ const y={feedOptions,inventory:{chicken:1},animals:[1,2,5,6].map(slot=>({slot,isMidpart:slot!==2,adult:true}))}
+ assert.deepEqual(yardOrders(y,breeding)[0][1],{action:'take_out',slot:2})
+ assert.deepEqual(yardOrders(y,{breed:true}),[])
+ assert.deepEqual(yardOrders({...y,feedOptions:[]},breeding),[])
+ assert.deepEqual(yardOrders({...y,animals:[y.animals[1],...[1,5,6].map(slot=>({slot,adult:false}))],feedOptions:[{...feedOptions[0],quantity:100}]},breeding),[])
+ assert.deepEqual(yardOrders({...y,animals:[{slot:1,adult:false,due:true}]},{breed:true,feed:'小麦'}),[])
  const coop=structuredClone(y)
  coop.inventory.chicken=0
  assert.deepEqual(yardOrders(coop,{breed:true}),[])
@@ -104,7 +110,7 @@ return (async()=>{
  assert.equal(pickExtra([[other,refill]],6,true),other)
  blockedUntil.delete(orderKey(refill))
  coop.animalBag=[]
- assert.deepEqual(yardOrders(coop,{breed:true})[0][1],{action:'place',slot:2,species:'chicken'})
+ assert.deepEqual(yardOrders(coop,breeding)[0][1],{action:'place',slot:2,species:'chicken'})
  coop.inventory.chicken=0
  assert.deepEqual(yardOrders(coop,{breed:true}),[])
  const shared={animals:[1,2].map(slot=>({slot,due:true,adult:false})),trough:{capacity:10,used:0},
@@ -122,9 +128,9 @@ return (async()=>{
  recordChange(farm,next);assert.equal(ledger.gross,80)
  cfg.modules={animals:true,field:true}
  cfg.mode='recipeGrow';cfg.autoBuy=true;cfg.reserve=0
- Object.assign(extra,{breed:true,buyChick:true,place:true})
+ Object.assign(extra,breeding,{buyChick:true,place:true})
  boot.shopItems.push({category:'SEED',name:'小鸡幼崽',id:'chick',enabled:true,price:25})
- const pen={animals:structuredClone(y.animals),inventory:{chicken:0,pig:0},animalBag:[]}
+ const pen={feedOptions,animals:structuredClone(y.animals),inventory:{chicken:0,pig:0},animalBag:[]}
  assert.deepEqual(yardOrders(pen,activeExtras()),[['young',{species:'chicken'}]])
  assert.deepEqual(yardOrders(pen,{place:true,buyPig:true}),[['young',{species:'pig'}]])
  assert.deepEqual(yardOrders({...pen,animals:pen.animals.map(a=>({...a,isMidpart:true}))},activeExtras()),[])
@@ -153,7 +159,8 @@ return (async()=>{
  await cycle();assert.deepEqual(events,[])
  farm.player.seniority=2025;delete exhausted.chick;blockedUntil.clear()
  await cycle();await cycle();assert.deepEqual(events,['buy'])
- deliver=true;blockedUntil.clear()
- await cycle();assert.deepEqual(events,['buy','buy','take_out','place'])
+ blockedUntil.clear();await cycle();assert.deepEqual(events,['buy'])
+ pen.inventory.chicken=1
+ await cycle();assert.deepEqual(events,['buy','take_out','place'])
  console.log('Tax, production value, multiple workers, inventory, chicken, fairness and ledger OK')
 })()})();`)

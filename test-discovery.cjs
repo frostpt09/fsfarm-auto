@@ -50,5 +50,22 @@ return (async()=>{
   assert.equal(posted[0].stationKey,'big_pot')
   w.materialInventory=[]
   assert.equal(recipeCropPlan(w).missing.size,0)
+  resetRecipeCollector()
+  w.jobs=[]
+  w.stations=[{stationKey:'universal_machine',unlocked:true,recipeBook:{recipes:[
+    {recipeKey:'machine_rapeseed_oil',name:'菜籽油',unlocked:false}]}}]
+  boot.crops=boot.crops.filter(c=>c.name!=='向日葵')
+  boot.shopItems=boot.shopItems.filter(i=>i.name!=='向日葵种子')
+  boot.crops.push({id:'sun',costKey:'sunflower',name:'向日葵',ornamental:true})
+  boot.shopItems.push({id:'137',category:'SEED',name:'向日葵种子',cropId:'sun'})
+  farm.player.seeds.sun=10
+  assert.equal(recipeCropPlan(w).seedNeeds.get('sun'),10)
+  await runRecipes()
+  assert.equal(posted.length,1,'不应试做并耗尽最后十粒向日葵种子')
+  farm.player.seeds.sun=11
+  recipeNextAt=0
+  await runRecipes()
+  assert.equal(posted.length,2)
+  assert.deepEqual(posted[1].inputs,[{cropKey:'seed:sunflower',quantity:10}])
   console.log('Discovery: missing wheat → planting → flour → trial OK')
 })()})();`)

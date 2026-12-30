@@ -24,6 +24,21 @@ eval(code.slice(0,code.indexOf('  // 等页面加载完'))+`
  assert.equal(orders.at(-1).quantity,1) // 12 - 10 reserved - 1 chick
  y.feedOptions[0].quantity=10
  assert.equal(yardOrders(y,opts).length,4)
+ const hen={id:11,species:'chicken',adult:true,meatYield:4}
+ const bag={animalBag:[hen,{id:'12',speciesName:'鸡',stageLabel:'成年',meatName:'生鸡肉',meatYield:4},
+   {...hen,id:13,isMidpart:true},{...hen,id:14,speciesName:'中分鸡'},
+   {...hen,id:15,meatYield:10},{...hen,id:16,adult:false,stageLabel:'成年'},
+   {...hen,id:17,stageLabel:'幼崽'},{...hen,id:18,meatYield:3},
+   {...hen,id:19,species:'pig',meatYield:8},{...hen,id:20,adult:undefined},
+   {...hen,id:21,meatName:'生猪排'}]}
+ const dismantled=opt=>workshopOrders(bag,opt).map(([route,b])=>{
+   assert.equal(route,'workshop/dismantle-animal')
+   return b.bagId
+ })
+ assert.deepEqual(dismantled({}),[])
+ assert.deepEqual(dismantled({meat:true}),[19])
+ assert.deepEqual(dismantled({chickenMeat:true}),[11,12])
+ assert.deepEqual(dismantled({meat:true,chickenMeat:true}),[11,12,19])
  const w={fishBag:[{id:2,fishKey:'koi',fishName:'锦鲤',meatYield:3},{id:3,fishName:'对虾',meatYield:2}],animalBag:[{species:'chicken',adult:true,id:1,meatYield:10},{species:'pig',adult:false,id:2,meatYield:2}],workers:{free:1},stations:[{stationKey:'barrel',unlocked:true,discoveredRecipes:[{name:'酿酒',ingredients:[{cropKey:'potato',quantity:10}]}]}]}
  const want={fish:true,meat:true,recipe:'酿酒'}
  assert.deepEqual(workshopOrders(w,want).map(x=>x[0]),['workshop/dismantle-fish','workshop/start'])

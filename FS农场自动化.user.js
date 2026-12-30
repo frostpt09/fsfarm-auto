@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FS农场 自动极巨化
 // @namespace    fsfarm-auto
-// @version      6.2.9
+// @version      6.3.2
 // @author       yvesooi09
 // @homepageURL  https://github.com/frostpt09/fsfarm-auto
 // @supportURL   https://github.com/frostpt09/fsfarm-auto/issues
@@ -121,6 +121,7 @@
     if (!res.ok || (data && data.ok === false)) {
       const err = new Error((data && (data.error || data.message)) || `HTTP ${res.status}`);
       err.status = res.status;
+      err.readOnly = !body;
       err.retry = res.status===429 || (!body && res.status>=500);
       const hint=res.headers?.get('Retry-After');
       if (hint) err.after=Number.isFinite(+hint)?Number(hint)*1000:Date.parse(hint)-Date.now();
@@ -191,7 +192,7 @@
       await sleep(cfg.actionGapMs);
       return true;
     } catch (e) {
-      if (e.status !== 400) throw e;
+      if (e.readOnly || e.status !== 400) throw e;
       stats.errors++;
       log(`${slot + 1}号地 ${actionName(action, extra)} 失败：${e.message}`, true);
       await sleep(cfg.actionGapMs);
@@ -224,13 +225,42 @@
 
   const youngNames={chicken:'小鸡幼崽',pig:'猪仔'};
   const shopIngredients=new Set(['盒装牛奶','黄油','酱料','糖','饮用水','可可脂块','大料包']);
-  const pendingIngredients=new Map();
+  // 每个账号独立保存尚未核实的购买，重启后先核对库存。
+  const receiptKey=()=> 'fsfarm_pending_v1:'+userId;
+  let receipts=new Map();
+  function restoreReceipts(){
+    receipts=new Map(JSON.parse(localStorage.getItem(receiptKey())||'[]'));
+  }
+  function receipt(key,value){
+    if(value)receipts.set(key,value);
+    else if(!receipts.delete(key))return;
+    localStorage.setItem(receiptKey(),JSON.stringify([...receipts]));
+  }
+  function checkIngredients(w,stock,fresh=false){
+    if(!Array.isArray(w.materialInventory))return;
+    for(const [key,r] of receipts){
+      if(!key.startsWith('food:'))continue;
+      if((stock.get(key)||0)>=r.expected){receipt(key,null);continue;}
+      // 只对服务器已确认成功的订单，在十分钟后用两次独立库存读取核对缺口。
+      if(!fresh||!r.confirmed||Date.now()-r.at<600000)continue;
+      if(!r.checked)receipt(key,{...r,checked:Date.now()});
+      else if(Date.now()-r.checked>=60000){
+        receipt(key,null);
+        log('食材库存已重新核对，将按当前缺口计算采购');
+      }
+    }
+  }
+  const cageItem=i=>i?.enabled&&(i.toolKind==='FISH_CAGE'||i.name==='捕鱼笼')&&i.price>0&&i.price<=500;
   const isIngredient=i=>i?.category==='FARM_FOOD'&&shopIngredients.has(i.name)&&
     i.enabled&&!i.landLocked&&!i.techLocked&&i.stock!==0&&Number(i.price)>0&&!Number(i.jishiPrice);
   async function buy(itemId, qty, purpose=null, stockBefore=0) {
     if (!running || !itemId || !cfg.autoBuy || isExhausted(itemId)) return false;
     const item = shopItem(itemId);
-    if(purpose==='ingredient'){
+    const key=purpose==='ingredient'?'food:'+itemId:youngNames[purpose]?purpose:null;
+    if(key&&receipts.has(key))return false;
+    if(purpose==='cage'){
+      if(preview||qty!==1||!activeExtras().cages||!cageItem(item))return false;
+    }else if(purpose==='ingredient'){
       if(preview||!isIngredient(item)||!(linkedCraft()||linkedDiscovery())||
          !Number.isSafeInteger(qty)||qty<1)return false;
     }else if(purpose){
@@ -249,7 +279,7 @@
     }
     const price = Number(item.price) || 0;
     const money = Number(farm?.player?.seniority ?? 0);
-    const reserve=(purpose||researching())?techReserve():cfg.reserve;
+    const reserve=(purpose||researching()||recipeGrowing())?techReserve():cfg.reserve;
     if(!Number.isFinite(money) || !Number.isFinite(reserve)) return false;
     // 服务器按「先鸡屎、后资历」结算，不能因为鸡屎够一份就拒绝购买。
     const shitPrice=Number(item.jishiPrice)||0;
@@ -262,23 +292,26 @@
     // 指定数量必须全部买到，否则整笔失败：买不到就减半再试（限购剩得不多时也能买到一部分）
     let lastErr = '';
     for (let q = n; running && q >= 1; q = q > 1 ? Math.floor(q / 2) : 0) {
-      try {
-        // 新版供销社按 requestId 做幂等：缺这个字段会被当成旧客户端或直接拒绝，
-        // 每次明确尝试都要生成新的编号，避免与上一次同数量订单混淆。
-        const res = await api('/FSfarm/api/shop/buy', {
-          userId, itemId: String(itemId), quantity: q, requestId: newRequestId(), checkOnly: false
-        });
-        if(purpose==='ingredient')pendingIngredients.set(String(itemId),stockBefore);
-        stats.buys++;
-        log(`购买 ${item.name} ×${q}：${stripEmoji(res.message || 'OK')}`);
-        if (res.farm) acceptFarm(res.farm); else await loadFarm();
+      const requestId=newRequestId();
+      const pending={at:Date.now(),expected:Number(stockBefore)+q,requestId};
+      if(key)receipt(key,pending);
+      let res;
+      try{
+        res=await api('/FSfarm/api/shop/buy',{userId,itemId:String(itemId),quantity:q,requestId,checkOnly:false});
+      }catch(e){
+        if(key&&[400,422,429].includes(e.status))receipt(key,null);
+        if(e.status!==400)throw e;
+        lastErr=e.message;
         await sleep(cfg.actionGapMs);
-        return true;
-      } catch (e) {
-        if (e.status !== 400) throw e;
-        lastErr = e.message;
-        await sleep(cfg.actionGapMs);
+        continue;
       }
+      // 只有下单本身被拒绝才减量。后续读取失败不能重发订单。
+      if(key)receipt(key,{...pending,confirmed:true});
+      stats.buys++;
+      log('购买 '+item.name+' ×'+q+'：'+stripEmoji(res.message||'OK'));
+      if(res.farm)acceptFarm(res.farm);else await loadFarm();
+      await sleep(cfg.actionGapMs);
+      return true;
     }
     // 连 1 个都买不到：限购满了 / 不是本土地能买的商品，过一阵再试
     exhausted[itemId] = Date.now();
@@ -1585,12 +1618,13 @@
   const extrasKey='fsfarm_extra_51';
   const extra=JSON.parse(localStorage.getItem(extrasKey)||'{}'), titles={
     cast:'自动手钓 QTE（前台运行，使用首个可用竿和饵，暂停新布笼）',
-    breed:'培养中分鸡（优先放回背包中分鸡，其次用库存鸡苗替换普通成年鸡）',
+    breed:'培养中分鸡（优先放回中分鸡，补苗需开启喂鸡并选主粮，保留最后一只成年鸡）',
     buyChick:'自动购买鸡苗（需培养中分鸡和自动购买，养满 4 只即停）',
     buyPig:'自动购买猪仔（需空位放幼崽和自动购买，仅补空位）',
     eggs:'收鸡蛋', traps:'领取笼内鱼获', deploy:'用库存捕鱼笼铺满空水域（占用手钓位）',
     cages:'缺笼时购买（需开启自动购买和部署）', place:'空位放库存鸡猪幼崽', take:'成年猪移入背包',
     chicken:'喂到期小鸡', pig:'补猪槽', fish:'拆普通鱼虾（保留锦鲤）',
+    chickenMeat:'拆背包普通成年鸡（仅拆产肉 4 份的鸡，保留中分鸡和幼鸡）',
     meat:'拆背包成年猪', claim:'领取全部作坊成品', inspect:'显示雇工与配方',
     compostInput:'堆肥桶自动投料（消耗库存果实，按下方名单）',
     compostPour:'堆肥桶满时自动倒出施肥（会影响全部正常作物）',
@@ -1607,7 +1641,7 @@
     garden:['flower'], backyard:['yardFlower'],
     fishing:['cast','traps','deploy','cages'],
     animals:['breed','buyChick','buyPig','eggs','place','take','chicken','pig','feed'],
-    workshop:['fish','meat','claim','inspect','recipe','gain']
+    workshop:['fish','chickenMeat','meat','claim','inspect','recipe','gain']
   };
   const moduleNames={field:'大农田',garden:'花圃',fishing:'钓鱼',backyard:'后院种植',animals:'养殖',workshop:'工坊'};
   if(!cfg.modules){
@@ -1636,10 +1670,10 @@
       for(const key of keys)if(extra[key])opt[key]=extra[key];
     }
     if(opt.cast)delete opt.deploy;
-    if(!opt.deploy)delete opt.cages;
+    if(!opt.deploy||!cfg.autoBuy)delete opt.cages;
     if(!opt.breed||!cfg.autoBuy)delete opt.buyChick;
     if(!opt.place||!cfg.autoBuy)delete opt.buyPig;
-    if(!opt.chicken&&!opt.breed&&!opt.pig)delete opt.feed;
+    if(!opt.chicken&&!opt.pig)delete opt.feed;
     if(!opt.compostInput){delete opt.compostKeep;delete opt.compostCrops;}
     return opt;
   }
@@ -1712,18 +1746,32 @@
     }
     return false;
   }
-  function chickenSwap(y,allowBuy=false){
-    const slots=[1,2,5,6];
+  const chickenSlots=[1,2,5,6];
+  const adultChicken=a=>a.adult===true||a.adult===1;
+  const feedFor=(y,opt)=>opt.feed&&y.feedOptions?.find(o=>o.name===opt.feed&&o.quantity>10&&o.source==='crop');
+  const chickFeed=f=>!!f?.staple&&Number(f.cropId)>0;
+  function feedNeeded(animals){
+    return animals.reduce((n,a)=>n+(adultChicken(a)?0:
+      Math.max(1,(Number(a.feedsRequired)||3)-(Number(a.feedCount)||0))),0);
+  }
+  function chickenSwap(y,opt){
     const variant=a=>a.isMidpart===true||a.isMidpart===1||a.speciesName==='中分鸡';
-    const chickens=y.animals.filter(a=>slots.includes(+a.slot));
-    const vacant=slots.find(n=>!chickens.some(a=>+a.slot===n));
-    const plain=chickens.find(a=>(a.adult===true||a.adult===1)&&!variant(a)&&
+    const chickens=y.animals.filter(a=>chickenSlots.includes(+a.slot));
+    const vacant=chickenSlots.find(n=>!chickens.some(a=>+a.slot===n));
+    const plain=chickens.find(a=>adultChicken(a)&&!variant(a)&&
       (a.isMidpart===false||a.isMidpart===0));
     const stored=(y.animalBag||[]).find(a=>a.species==='chicken'&&variant(a)&&Number(a.id)>0);
     const count=chickens.filter(variant).length;
     if(count===4)return {status:'中分鸡已满 4 只'};
     if(!vacant&&!plain)return {status:'等待小鸡成年或确认鸡种'};
-    if(allowBuy&&!stored&&Array.isArray(y.animalBag)&&y.inventory?.chicken===0)
+    if(!stored){
+      if(!opt.chicken)return {status:'自动喂鸡未开启，暂停补苗'};
+      const food=feedFor(y,opt),required=10+feedNeeded(chickens)+3;
+      if(!chickFeed(food)||food.quantity<required)return {status:'暂停补苗 · 需主粮至少 '+required+' 份（含保留 10 份）'};
+      if(!vacant&&chickens.filter(adultChicken).length<=1)return {status:'保留最后一只成年鸡，等待幼鸡长大'};
+    }
+    if(!stored&&receipts.has('chicken')&&!y.inventory?.chicken)return {status:'鸡苗等待到账'};
+    if(opt.buyChick&&!stored&&Array.isArray(y.animalBag)&&y.inventory?.chicken===0)
       return {buy:true,status:'待补 1 只鸡苗 · 到账后再换鸡'};
     if(!stored&&!(y.inventory?.chicken>0))return {status:'圈内中分鸡 '+count+'/4 · 成长中 '+chickens.filter(a=>a.adult===false||a.adult===0).length+' 只 · '+(Array.isArray(y.animalBag)?'背包无中分鸡':'未读到动物背包')+(y.inventory?.chicken==null?' · 鸡苗库存未知':' · 鸡苗 0')};
     const action=!vacant?{action:'take_out',slot:+plain.slot}:
@@ -1747,28 +1795,31 @@
     }
     if(Array.isArray(y.animals)){
       if(opt.breed){
-        const swap=chickenSwap(y,opt.buyChick);
+        const swap=chickenSwap(y,opt);
         if(swap.buy)list.push(['young',{species:'chicken'}]);
         if(swap.action)list.push(['backyard/action',swap.action]);
       }
       if(opt.take) for(const a of y.animals)
         if([7,8,11,12].includes(+a.slot) && a.adult===true) add('take_out',{slot:+a.slot});
-      if(opt.place) for(const [species,slots] of Object.entries({chicken:[1,2,5,6],pig:[7,8,11,12]})){
+      if(opt.place) for(const [species,slots] of Object.entries({chicken:chickenSlots,pig:[7,8,11,12]})){
         if(species==='chicken'&&opt.breed)continue;
         const slot=slots.find(n=>!y.animals.some(a=>+a.slot===n));
         if(slot && y.inventory?.[species]>0) add('place',{slot,species});
-        else if(slot&&species==='pig'&&opt.buyPig&&y.inventory?.pig===0)
+        else if(slot&&species==='pig'&&opt.buyPig&&!receipts.has('pig')&&y.inventory?.pig===0)
           list.push(['young',{species:'pig'}]);
       }
     }
-    const food=opt.feed&&y.feedOptions?.find(o=>o.name===opt.feed && o.quantity>10 && o.source==='crop');
+    const food=feedFor(y,opt);
     if(food){
-      // 调度器会重排任务，猪槽只能使用到期小鸡之外的余粮。
       const surplus=Math.floor(food.quantity)-10;
-      const due=(opt.chicken||opt.breed)&&food.staple&&Number(food.cropId)>0
-        ? (y.animals||[]).filter(a=>[1,2,5,6].includes(+a.slot)&&a.due&&!a.adult) : [];
-      for(const a of due.slice(0,surplus)) add('feed',{slot:+a.slot,cropId:+food.cropId});
-      const quantity=Math.min(10,surplus-due.length,y.trough?.capacity-y.trough?.used);
+      const chicks=opt.chicken&&chickFeed(food)
+        ?(y.animals||[]).filter(a=>chickenSlots.includes(+a.slot)&&!adultChicken(a)):[];
+      const due=chicks.filter(a=>a.due);
+      for(const a of due.slice(0,surplus))add('feed',{slot:+a.slot,cropId:+food.cropId});
+      const addingChick=list.some(([,b])=>b.species==='chicken'||(b.action==='take_out'&&chickenSlots.includes(b.slot)));
+      const reserved=opt.breed&&opt.chicken&&chickFeed(food)
+        ?feedNeeded(chicks)+(addingChick?3:0):due.length;
+      const quantity=Math.min(10,surplus-reserved,y.trough?.capacity-y.trough?.used);
       if(opt.pig && food.key && quantity>0) add('trough_deposit',{key:food.key,quantity});
     }
     return list;
@@ -1796,7 +1847,11 @@
       stock.set('seed:'+k,seedQty(c.id));
     }
     for(const m of w.materialInventory||[])if(m.usableAsInput&&m.productKey){
-      if(m.productKey.startsWith('seed:'))stock.set(m.productKey,Math.max(stock.get(m.productKey)||0,Number(m.quantity)));
+      if(m.productKey.startsWith('seed:')){
+        // 同一批种子可能同时出现在农场和工坊，按较小可用量保护留种。
+        const key=m.productKey;
+        stock.set(key,Math.min(stock.get(key)??Infinity,Number(m.quantity)||0));
+      }
       else stock.set(m.productKey,(stock.get(m.productKey)||0)+(Number(m.quantity)||0));
     }
     return stock;
@@ -1805,13 +1860,12 @@
   function productionPlan(w){
     const options=craftOptions(w),target=selectedCraft(options,extra.recipe);
     const missing=new Map(),notes=new Set(),orders=[],claims=[],purchases=new Map();
-    const plan={missing,seedGoals:new Set(),frontier:[],ready:[],fast:false,orders,summary:'指定物品不可用，请刷新工坊'};
+    const plan={missing,seedGoals:new Set(),seedNeeds:new Map(),frontier:[],ready:[],fast:false,orders,summary:'指定物品不可用，请刷新工坊'};
     const discover=linkedDiscovery();
     if(!target&&!discover)return plan;
     const crops=new Map(boot.crops.map(c=>[c.costKey||c.id,c]));
     const stock=productionStock(w),makers=new Map(),pending=new Map(),jobs=new Map();
-    for(const [id,before] of pendingIngredients)
-      if((stock.get('food:'+id)||0)>before)pendingIngredients.delete(id);
+    checkIngredients(w,stock);
     const add=(map,k,n)=>map.set(k,(map.get(k)||0)+n);
     function sameInputs(actual,expected){
       if(!actual?.length||actual.length!==expected.length)return false;
@@ -1875,14 +1929,14 @@
         inputs.push({cropKey:k,quantity:qty});
         const flower=k.startsWith('seed:')&&crops.get(k.slice(5));
         if(flower?.ornamental){
-          const live=techBeds().some(p=>!p.empty&&p.cropId===flower.id&&!p.blocked&&!p.canClear&&p.ornamentalKind!=='rotten');
-          const reserve=live?0:1;
+          add(plan.seedNeeds,flower.id,total);
+          const reserve=flowerReserve(flower.id);
           if((stock.get(k)||0)<qty+reserve)canStart=false;
           const shortage=total+reserve-(supply.get(k)||0);
           if(shortage>0){
             plan.seedGoals.add(flower.id);
             add(missing,flower.id,shortage);
-            notes.add(flower.name+'需收种，请启用花坛并留空花名');
+            notes.add(flower.name+'需繁种 ×'+shortage);
           }
           supply.set(k,Math.max(0,(supply.get(k)||0)-total));
           continue;
@@ -1942,7 +1996,7 @@
     let budget=Math.max(0,Number(farm.player.seniority)-techReserve());
     for(const [id,quantity] of purchases){
       const item=shopItem(id);
-      if(pendingIngredients.has(id)){
+      if(receipts.has('food:'+id)){
         notes.add(item.name+' 等待入库确认，暂停重复采购');
         continue;
       }
@@ -1964,21 +2018,28 @@
       [...missing].map(([id,n])=>cropName(id)+' ×'+n).join('、')||'暂无作物缺口',...notes].join('\n');
     return plan;
   }
-  function workshopOrders(w,opt){
+  function workshopOrders(w,opt,linkedPlan){
     if(recipeMode())opt={...opt,claim:false,recipe:false};
     const list=[];
     if(opt.claim && w.jobs?.some(j=>j.status==='ready')) list.push(['workshop/claim-all',{}]);
     if(opt.fish) for(const f of w.fishBag||[])
       if(f.id && f.fishKey!=='koi' && ['草鱼','鲇鱼','鲶鱼','鲈鱼','鲤鱼','对虾'].includes(f.fishName) && f.meatYield>0)
         list.push(['workshop/dismantle-fish',{fishId:f.id}]);
-    if(opt.meat) for(const a of w.animalBag||[]){
+    if(opt.meat||opt.chickenMeat) for(const a of w.animalBag||[]){
+      if(!Number.isSafeInteger(+a.id)||+a.id<=0||!(a.meatYield>0))continue;
+      if(a.adult!=null&&a.adult!==true&&a.adult!==1)continue;
+      if(a.stageLabel? a.stageLabel!=='成年' : !a.adult)continue;
+      // 案板旧版不一定返回变异标记，普通成年鸡产 4 份，中分鸡产 10 份。
+      const chicken=a.species==='chicken'||['鸡','小鸡','成年鸡','普通鸡','普通成年鸡'].includes(a.speciesName)||a.meatName==='生鸡肉';
       const pig=a.species==='pig' || ['猪','猪仔','仔猪'].includes(a.speciesName) || a.meatName==='生猪排';
-      if(a.id && pig && (a.adult===true || a.stageLabel==='成年') && a.meatYield>0)
-        list.push(['workshop/dismantle-animal',{bagId:a.id}]);
+      if(chicken===pig||/中分/.test(a.speciesName||'')||a.isMidpart)continue;
+      if(chicken&&(!opt.chickenMeat||Number(a.meatYield)!==4))continue;
+      if(pig&&!opt.meat)continue;
+      list.push(['workshop/dismantle-animal',{bagId:+a.id}]);
     }
     if((opt.prepareRecipes&&linkedDiscovery())||(opt.recipe&&linkedCraft())){
       if(list.some(([route])=>route==='workshop/claim-all'))return list;
-      return [...list,...productionPlan(w).orders];
+      return [...list,...(linkedPlan||productionPlan(w)).orders];
     }
     const target=opt.recipe&&selectedCraft(craftOptions(w),opt.recipe);
     if(target && w.workers?.free>0) for(const s of [target.s]){
@@ -1991,6 +2052,7 @@
       if(active) continue;
       const r=target.r;
       if(!r?.ingredients?.length) continue;
+      if(!safeFlowerInputs(r.ingredients,w))continue;
       if(r.ingredients.some(i=>i.cropKey==='@attr:fruit'||i.attribute==='fruit')){
         const picked=selectIngredients(r.ingredients,w);
         if(picked?.some(i=>i.cropKey==='white_strawberry')){
@@ -2026,20 +2088,106 @@
     }
     return list;
   }
-  function bedOrders(opt,fields=farm.beds||[]){
+  // 只翻脚本在该花坛播下的垫种。每个在途垫种预留一粒目标花种。
+  const bedPrep=new Map();
+  const bedPrepKey=()=> 'fsfarm_flower_prep_v1:'+userId+':'+farm.land?.key;
+  function savePrep(){localStorage.setItem(bedPrepKey(),JSON.stringify([...bedPrep]));}
+  function restorePrep(){
+    bedPrep.clear();
+    for(const [slot,job] of JSON.parse(localStorage.getItem(bedPrepKey())||'[]')){
+      const p=farm.beds?.find(b=>b.slot===slot);
+      if(p&&matchesPrep(p,job))bedPrep.set(slot,job);
+    }
+    savePrep();
+  }
+  function matchesPrep(p,j){
+    return j&&!p.empty&&!p.buff&&!p.ornamental&&p.cropId===j.cropId&&
+      (!j.plantedAt||j.plantedAt===p.plantedAt);
+  }
+  function reservedSeeds(id,fields=farm.beds||[]){
+    return fields.filter(p=>{
+      const j=bedPrep.get(p.slot);
+      return matchesPrep(p,j)&&j.flowerId===id&&cfg.modules[bedGroup(p)];
+    }).length;
+  }
+  function flowerPlant(p,id,used=new Map()){
+    if(!p.buff)for(const cropId of ['upland_rice','cabbage']){
+      const n=used.get(cropId)||0;
+      if(seedQty(cropId)<=n||!boot.crops.some(c=>c.id===cropId&&!c.ornamental))continue;
+      used.set(cropId,n+1);
+      return {slot:p.slot,action:'plant',cropId,flowerId:id};
+    }
+    return {slot:p.slot,action:'plant',cropId:id};
+  }
+  function prepAction(p){
+    if(!matchesPrep(p,bedPrep.get(p.slot))||!usableBed(p))return null;
+    if(p.canCompost)return {slot:p.slot,action:'compost',tier:farm.player.hasGoldenHoe?'gold':'normal'};
+    if(p.canWater)return {slot:p.slot,action:'water'};
+    if(p.canHarvest)return {slot:p.slot,action:'harvest'};
+    return null;
+  }
+  async function runBed({slot,action,flowerId,...args}){
+    if(!await act(slot,action,args))return false;
+    const p=farm.beds?.find(b=>b.slot===slot);
+    if(flowerId&&p&&!p.empty&&p.cropId===args.cropId){
+      bedPrep.set(slot,{flowerId,cropId:p.cropId,plantedAt:p.plantedAt});
+      savePrep();
+    }else if(bedPrep.has(slot)&&(!p||!matchesPrep(p,bedPrep.get(slot)))){
+      bedPrep.delete(slot);savePrep();
+    }
+    return true;
+  }
+  const usableBed=p=>!p.locked&&!p.blocked&&!p.potatoMine&&!p.mutated&&!p.canClear;
+  const livingFlower=(p,id)=>usableBed(p)&&!p.empty&&p.cropId===id&&p.ornamentalKind!=='rotten';
+  function hasFlowerSource(id){
+    return (farm.beds||[]).some(p=>livingFlower(p,id)&&cfg.modules[bedGroup(p)]&&
+      (bedName(bedGroup(p))||researching()||recipeGrowing()));
+  }
+  const flowerReserve=id=>Math.max(reservedSeeds(id),hasFlowerSource(id)?0:1);
+  function safeFlowerInputs(inputs,w){
+    const seeds=inputs.filter(i=>i.cropKey?.startsWith('seed:'));
+    if(!seeds.length)return true;
+    const stock=productionStock(w);
+    for(const {cropKey:k,quantity} of seeds){
+      const c=boot.crops.find(c=>c.ornamental&&(c.costKey||c.id)===k.slice(5));
+      if(!c)continue;
+      const left=(stock.get(k)||0)-Number(quantity);
+      if(!(left>=flowerReserve(c.id)))return false;
+      stock.set(k,left);
+    }
+    return true;
+  }
+  function bedOrders(opt,fields=farm.beds||[],notes){
     const crop=boot.crops.find(c=>c.ornamental && c.name===opt.flower);
     if(!crop) return [];
     const list=[];
-    const keep=flowerPlan(null,crop.id,fields).slot;
-    let seeds=seedQty(crop.id);
-    for(const p of fields){
+    const keep=new Set();
+    const ids=new Set([crop.id,...fields.filter(p=>!p.empty&&p.cropId!==crop.id&&
+      boot.crops.some(c=>c.id===p.cropId&&c.ornamental)).map(p=>p.cropId)]);
+    for(const id of ids){
+      const current=id===crop.id;
+      const f=flowerPlan(null,id,fields,current?opt.seedNeed||0:0,!current);
+      for(const slot of f.keep)keep.add(slot);
+      if(current)notes?.push(crop.name+' · 库存种子 '+seedQty(id)+' · 留种 '+f.keep.size+' 格 · 预计收种 '+f.expected);
+    }
+    const used=new Map(),reserved=reservedSeeds(crop.id);
+    let seeds=Math.max(0,seedQty(crop.id)-reserved);
+    if(reserved)notes?.push(crop.name+' · 垫种沤肥中 '+reserved+' 格');
+    const starter=SEED_ITEM[crop.id];
+    if(!seeds&&!reserved&&fields.some(p=>usableBed(p)&&p.empty)&&
+       !hasFlowerSource(crop.id)&&starter&&techCanBuy(starter))
+      list.push(['flowerSeed',{key:starter,cropId:crop.id}]);
+    if(opt.seedNeed&&seedQty(crop.id)>=opt.seedNeed+flowerReserve(crop.id))seeds-=opt.seedNeed;
+    for(const p of [...fields].sort((a,b)=>Number(!!b.buff)-Number(!!a.buff))){
       if(p.locked||p.blocked||p.potatoMine) continue;
+      const prep=prepAction(p);
+      if(prep){list.push(['bed',prep]);continue;}
       if(p.empty&&seeds>0){
-        list.push(['bed',{slot:p.slot,action:'plant',cropId:crop.id}]);
+        list.push(['bed',flowerPlant(p,crop.id,used)]);
         seeds--;
       }
-      if(p.empty || p.cropId!==crop.id) continue;
-      const harvest=p.canHarvest&&p.slot!==keep&&['bouquet','seeds','rotten'].includes(p.ornamentalKind);
+      if(p.empty || !ids.has(p.cropId)) continue;
+      const harvest=p.canHarvest&&!keep.has(p.slot)&&['bouquet','seeds','rotten'].includes(p.ornamentalKind);
       const action=harvest?'harvest':p.canWater?'water':p.canWeed?'weed':null;
       if(action) list.push(['bed',{slot:p.slot,action}]);
     }
@@ -2174,7 +2322,7 @@
     const waits=[120000];
     const add=ms=>{if(ms>0) waits.push(ms+1200);};
     if(extra.eggs && y?.eggs?.hourlyRate>0) add(3600000*Math.max(1,y.eggs.cap-y.eggs.cache-1)/y.eggs.hourlyRate);
-    if(extra.chicken || extra.pig || extra.take || extra.breed)
+    if(extra.chicken || extra.pig || extra.take)
       for(const a of y?.animals||[]) if(!a.adult) add(a.remainingMs);
     if(extra.traps) for(const t of y?.fishing?.traps||[]) if(t.enabled) add(t.nextCaptureInMs);
     if(extra.cast)for(const c of y?.fishing?.waterCells||[])add(c.remainingMs);
@@ -2183,28 +2331,45 @@
     if((extra.compostInput||extra.compostPour) && farm.compost?.waiting) add(farm.compost.remainingMs);
     return Math.max(5000,Math.min(...waits));
   }
+  // 购买与刷新分开。购买失败只暂缓这一项，库存读取失败交给主循环。
+  async function purchaseExtra(route,b,w){
+    const key=orderKey([route,b]);
+    const ingredient=route==='ingredient',young=route==='young';
+    const purpose=young?b.species:route==='flowerSeed'?null:route;
+    const item=young?boot.shopItems.find(i=>i.category==='SEED'&&i.name===youngNames[b.species]&&i.enabled):
+      route==='cage'?boot.shopItems.find(cageItem):shopItem(b.key);
+    if(route==='flowerSeed'&&seedQty(b.cropId))return false;
+    const before=ingredient?productionStock(w).get('food:'+b.key)||0:0;
+    blockedUntil.set(key,Date.now()+300000);
+    if(!item||!await buy(String(item.id),ingredient?b.quantity:1,purpose,before)){
+      if(young)log(youngNames[b.species]+'未购入 · 检查供销社和保留资历 '+techReserve(),true);
+      return false;
+    }
+    if(route!=='flowerSeed'||seedQty(b.cropId))blockedUntil.delete(key);
+    return true;
+  }
   async function runExtras(){
     const extra=activeExtras();
     if(!Object.values(extra).some(Boolean) || Date.now()<nextExtra) return;
     nextExtra=Date.now()+60000;
     const yard=extra.cast||extra.eggs||extra.traps||extra.deploy||extra.pig||extra.chicken||extra.place||extra.take||extra.breed;
-    const shop=extra.prepareRecipes||extra.inspect||extra.gain||extra.claim||extra.fish||extra.meat||extra.recipe;
+    const shop=extra.prepareRecipes||extra.inspect||extra.gain||extra.claim||extra.fish||extra.meat||extra.chickenMeat||extra.recipe;
     let y,w;
     if(yard && farm.backyardUnlocked) y=await api('/FSfarm/api/backyard');
-    if(shop && running) w=await api('/FSfarm/api/workshop');
+    if(shop && running){
+      w=await api('/FSfarm/api/workshop');
+      if(receipts.size)checkIngredients(w,productionStock(w),true);
+    }
     for(let count=0;running && count<5;count++){
       const notes=[];
       if(yard && !farm.backyardUnlocked) notes.push('后院未开放 · 需土地扩展 Ⅱ');
       if(y) notes.push('蛋 '+(y.eggs?.cache??0)+' · 每小时 '+(y.eggs?.hourlyRate??'?')+' · 猪槽 '+(y.trough?.used??0)+'/'+(y.trough?.capacity??'?'));
       for(const species of Object.keys(youngNames)){
-        const key=orderKey(['young',{species}]);
-        if(y?.inventory?.[species]>0)blockedUntil.delete(key);
-        else if(blockedUntil.get(key)===Infinity)notes.push(youngNames[species]+'等待到账 · 暂停重复购买');
+        if(y?.inventory?.[species]>0)receipt(species,null);
+        else if(receipts.has(species))notes.push(youngNames[species]+'等待到账 · 暂停重复购买');
       }
       if(y&&extra.breed&&Array.isArray(y.animals)){
-        notes.push('中分鸡 · '+chickenSwap(y,extra.buyChick).status);
-        if(!y.feedOptions?.some(o=>o.source==='crop'&&o.staple&&o.name===extra.feed&&o.quantity>10&&Number(o.cropId)>0))
-          notes.push('自动喂鸡暂停 · 请选主粮并保有至少 11 份');
+        notes.push('中分鸡 · '+chickenSwap(y,extra).status);
       }
       if((extra.compostInput||extra.compostPour) && farm.compost){
         const c=farm.compost;
@@ -2219,11 +2384,14 @@
         if(extra.inspect) for(const s of w.stations||[]) for(const r of s.discoveredRecipes||[])
           notes.push(r.name+' ← '+(r.ingredients||[]).map(i=>(i.cropName||i.cropKey)+'×'+i.quantity).join('+')+' → '+(r.outputs||[]).map(o=>o.productName+' '+o.probabilityPct+'%').join(' / '));
       }
+      const linkedPlan=w&&(linkedCraft()||linkedDiscovery())?productionPlan(w):null;
+      const flowers=[...new Set([extra.flower,extra.yardFlower].filter(Boolean))].map(flower=>{
+        const id=boot.crops.find(c=>c.ornamental&&c.name===flower)?.id;
+        return bedOrders({flower,seedNeed:linkedPlan?.seedNeeds.get(id)},(farm.beds||[]).filter(p=>extra[groups[bedGroup(p)][0]]===flower),notes);
+      });
       const info=panel?.querySelector('#fsa-extra-info');
       if(info) info.textContent=notes.join('\n');
-      const flowers=[...new Set([extra.flower,extra.yardFlower].filter(Boolean))].map(flower=>
-        bedOrders({flower},(farm.beds||[]).filter(p=>extra[groups[bedGroup(p)][0]]===flower)));
-      const order=pickExtra([...flowers,y?yardOrders(y,extra):[],w?workshopOrders(w,extra):[],
+      const order=pickExtra([...flowers,y?yardOrders(y,extra):[],w?workshopOrders(w,extra,linkedPlan):[],
         compostOrders(farm.compost,extra)],Date.now(),extra.breed);
       if(!order){
         nextExtra=Date.now()+nextService(y,w);
@@ -2245,37 +2413,23 @@
       lastDone.set(key,Date.now());
       nextExtra=Date.now()+5000;
       try{
-        if(route==='ingredient'){
-          const id=body.key,k='food:'+id,before=productionStock(w).get(k)||0;
-          blockedUntil.set(key,Date.now()+300000);
-          if(!await buy(id,body.quantity,'ingredient',before))continue;
-          if(!running)return;
-          w=await api('/FSfarm/api/workshop');
-          if((productionStock(w).get(k)||0)>before){
-            pendingIngredients.delete(id);
-            blockedUntil.delete(key);
-            recipeNextAt=0;
-          }else log(shopItem(id).name+' 未确认入库 · 暂停重复采购',true);
-          continue;
-        }else if(route==='young'){
-          const species=body.species,name=youngNames[species];
-          const item=boot.shopItems.find(i=>i.category==='SEED'&&i.name===name&&i.enabled);
-          blockedUntil.set(key,Date.now()+300000);
-          if(!item||!await buy(String(item.id),1,species)){
-            log(name+'未购入 · 请检查供销社及保留资历 '+techReserve(),true);
-            continue;
+        if(['ingredient','young','cage','flowerSeed'].includes(route)){
+          if(!await purchaseExtra(route,body,w)||!running)continue;
+          if(route==='ingredient'){
+            w=await api('/FSfarm/api/workshop');
+            checkIngredients(w,productionStock(w));
+            if(!receipts.has('food:'+body.key))recipeNextAt=0;
+            else log(shopItem(body.key).name+' 未确认入库 · 暂停重复采购',true);
+          }else if(route!=='flowerSeed'){
+            y=await api('/FSfarm/api/backyard');
+            if(route==='young'&&y.inventory?.[body.species]>0)receipt(body.species,null);
+            if(route==='cage'&&!y.fishing?.inventory?.FISH_CAGE)blockedUntil.set(key,Date.now()+300000);
           }
-          blockedUntil.set(key,Infinity);
-          if(!running)return;
-          y=await api('/FSfarm/api/backyard');
-          if(!(y.inventory?.[species]>0))log(name+'未确认到账 · 暂停重复购买',true);
           continue;
-        }else if(route==='cage'){
-          const item=boot.shopItems.find(i=>i.enabled && (i.toolKind==='FISH_CAGE'||i.name==='捕鱼笼') && i.price>0 && i.price<=500);
-          if(!item || !cfg.autoBuy || !await buy(String(item.id),1)) blockedUntil.set(key,Date.now()+600000);
         }else if(route==='bed'){
-          const {slot,action,...args}=body;
-          if(!await act(slot,action,args)) blockedUntil.set(key,Date.now()+120000);
+          const {action}=body;
+          if(!await runBed(body)) blockedUntil.set(key,Date.now()+120000);
+          else if(action==='harvest'&&linkedDiscovery())recipeNextAt=0;
           continue;
         }else if(route==='farm/action'){
           const res=await api('/FSfarm/api/farm/action',body);
@@ -2285,7 +2439,7 @@
           await loadFarm();
         }else{
           const res=await api('/FSfarm/api/'+route,body);
-          if(extra.prepareRecipes&&route==='workshop/claim')recipeNextAt=0;
+          if(recipeMode()&&(route==='workshop/claim'||route==='workshop/dismantle-animal'))recipeNextAt=0;
           stats.actions++;
           if(ledger && body.action==='collect_eggs') ledger.eggs+=Math.floor(Number(y.eggs.cache));
           if(ledger && (route==='workshop/start'||route==='workshop/batch/start')) ledger.orders++;
@@ -2295,13 +2449,16 @@
         }
         if(!running) return;
         if(route.startsWith('workshop/')) w=await api('/FSfarm/api/workshop');
-        else if(route.startsWith('backyard/')||route==='cage') y=await api('/FSfarm/api/backyard');
+        else if(route.startsWith('backyard/')){
+          y=await api('/FSfarm/api/backyard');
+          if(body.action==='take_out'&&(extra.meat||extra.chickenMeat))w=await api('/FSfarm/api/workshop');
+        }
         else if(route==='farm/action'){
           if(yard) y=await api('/FSfarm/api/backyard');
           if(shop) w=await api('/FSfarm/api/workshop');
         }
       }catch(e){
-        if(![400,422].includes(e.status)) throw e;
+        if(e.readOnly||![400,422].includes(e.status)) throw e;
         blockedUntil.set(key,Date.now()+300000);
         log('暂缓此项五分钟 · '+e.message,true);
         await sleep(cfg.actionGapMs);
@@ -2575,6 +2732,7 @@
         c.inputs=selectIngredients(c.inputs,w);
         if(!c.inputs)continue;
       }
+      if(!safeFlowerInputs(c.inputs,w))continue;
       if(linkedDiscovery()){
         const stock=productionStock(w);
         if(c.inputs.some(i=>(stock.get(i.cropKey)||0)<i.quantity))continue;
@@ -3106,22 +3264,30 @@
     log('已解锁 '+goal.name+' · '+stripEmoji(res.message||'已核验'));
   }
   const flowerYield=p=>Math.max(1,Number(p.estimatedYield||p.harvestYield)||1);
-  function flowerPlan(plan,id,fields=techBeds()){
-    const beds=fields.filter(p=>!p.empty&&!p.locked&&!p.blocked&&!p.mutated&&!p.canClear&&
-      p.cropId===id&&p.ornamentalKind!=='rotten');
-    const need=plan?(plan.missing.get(id)||0):Infinity;
-    if(plan?.seedGoals?.has(id))return {slot:null,covered:beds.reduce((n,p)=>n+2*flowerYield(p),0)>=need,
-      waiting:!seedQty(id)&&beds.length>0};
-    const seedPending=beds.some(p=>p.ornamentalKind==='seeds');
+  function flowerPlan(plan,id,fields=techBeds(),seedNeed=0,retiring=false){
+    const beds=fields.filter(p=>livingFlower(p,id));
+    const seeds=Math.max(0,seedQty(id)-reservedSeeds(id)),keep=new Set();
+    const preparing=reservedSeeds(id,fields);
+    const capacity=fields.filter(usableBed).length;
+    const seedGoal=plan?.seedGoals?.has(id);
+    const need=plan?.missing.get(id)||0;
     const flowers=beds.filter(p=>p.ornamentalKind!=='seeds');
-    const growing=flowers.reduce((n,p)=>n+flowerYield(p),0);
-    const first=flowers.filter(p=>p.ornamentalKind==='bouquet').sort((a,b)=>a.slot-b.slot)[0];
-    const seeds=seedQty(id);
-    // 同品种最后一粒已经播下也能繁种。留种格不同时算作花束。
-    const saving=first&&!seedPending&&(!seeds||
-      seeds===1&&need>growing+flowerYield(first));
-    const bouquets=growing-(saving?flowerYield(first):0);
-    return {slot:saving?first.slot:null,covered:need<=bouquets,
+    const ripe=flowers.filter(p=>p.ornamentalKind==='bouquet')
+      .sort((a,b)=>flowerYield(b)-flowerYield(a)||a.slot-b.slot);
+    let expected=beds.filter(p=>p.ornamentalKind==='seeds').reduce((n,p)=>n+2*flowerYield(p),0);
+    let bouquets=flowers.reduce((n,p)=>n+flowerYield(p),0);
+    // 指定花坛为下一轮和工坊备种；切换品种后只保留繁殖来源。
+    // 科技和配方按剩余花束缺口估算还要播多少格。
+    const target=()=>retiring?1:!plan?capacity+seedNeed:
+      seedGoal?seeds+need:Math.max(1,Math.min(capacity,need-bouquets));
+    for(const p of ripe){
+      if(seeds+expected>=target())break;
+      keep.add(p.slot);
+      bouquets-=flowerYield(p);
+      expected+=2*flowerYield(p);
+    }
+    return {keep,slot:keep.values().next().value??null,expected,
+      covered:seedGoal?expected+2*(bouquets+preparing)>=need:need<=bouquets+preparing,
       waiting:!seeds&&beds.length>0};
   }
   function techTargets(plan,beds){
@@ -3132,7 +3298,8 @@
       if(!crop||!!crop.ornamental!==beds||!plan.missing.has(id)||!techHasSeed(id))continue;
       if(beds){
         const f=flowerPlan(plan,id);
-        if(f.covered||f.waiting)continue;
+        const reserved=reservedSeeds(id);
+        if(f.covered||f.waiting||(reserved&&seedQty(id)<=reserved)||(!seedQty(id)&&hasFlowerSource(id)))continue;
       }
       targets.push({id,seed:SEED_ITEM[id]});
     }
@@ -3157,6 +3324,11 @@
     if(!running || p.locked || p.potatoMine) return;
     if(p.canClear && !p.empty) return act(p.slot,'clear');
     if(p.blocked) return;
+    if(bed&&matchesPrep(p,bedPrep.get(p.slot))){
+      const prep=prepAction(p);
+      if(prep)return runBed(prep);
+      return;
+    }
     const job=!bed && techJobs.get(p.slot);
     if(job){
       if(giant(p) || regrowing(p) || !p.empty && p.cropId!==job.main.crop.id && p.cropId!==job.fill?.crop.id){
@@ -3180,11 +3352,11 @@
       if(!running || !seedQty(target.id)) return;
       const fresh=(bed?farm.beds:farm.plots)?.find(q=>q.slot===p.slot);
       if(fresh?.empty && !fresh.locked && !fresh.blocked)
-        return act(p.slot,'plant',{cropId:target.id});
+        return bed?runBed(flowerPlant(fresh,target.id)):act(p.slot,'plant',{cropId:target.id});
       return;
     }
     if(giant(p) && p.giantRep!==p.slot) return;
-    if(bed&&p.ornamentalKind==='bouquet'&&(plan.seedGoals?.has(p.cropId)||flowerPlan(plan,p.cropId).slot===p.slot))return;
+    if(bed&&p.ornamentalKind==='bouquet'&&flowerPlan(plan,p.cropId).keep.has(p.slot))return;
     if(p.canHarvest && (!p.ornamental || ['bouquet','seeds','rotten'].includes(p.ornamentalKind)))
       return act(p.slot,'harvest');
     if(p.canWater) return act(p.slot,'water');
@@ -3227,7 +3399,7 @@
       plan=workshop?recipeCropPlan(workshop):await readTech();
       if(plan.ready.length) return true;
     }
-    const plots=[...techBeds(),...farm.plots].sort((a,b)=>Number(b.canHarvest||false)-Number(a.canHarvest||false));
+    const plots=[...techBeds(),...farm.plots].sort((a,b)=>Number(!!b.canHarvest)-Number(!!a.canHarvest)||Number(!!b.buff)-Number(!!a.buff));
     for(const old of plots){
       if(!running || stats.actions-before>=16) break;
       if(techTeam?.slots.includes(old.slot)) continue;
@@ -3371,7 +3543,7 @@
     panel.style.cssText = 'position:fixed;right:12px;bottom:12px;width:min(380px,96vw);max-height:90vh;overflow:auto;z-index:99999;background:#1e1f24;color:#eee;border:1px solid #555;border-radius:10px;font:12px/1.5 system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,.4)';
     panel.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #444;cursor:move" id="fsa-head">
-        <b>FS农场 · 手动回收 v6.2.9</b>
+        <b>FS农场 · 手动回收 v6.3.2</b>
         <span><button id="fsa-toggle">开始</button> <button id="fsa-min">–</button></span>
       </div>
       <div id="fsa-body" style="padding:8px 10px">
@@ -3415,7 +3587,8 @@
         </details>
         <button id="fsa-refresh-options" type="button">刷新花卉和饲料库存</button>
         <small id="fsa-options-status"></small>
-        <details><summary>花圃 · 主场四格</summary><select id="fsa-flower"></select><div id="fsa-garden"></div></details>
+        <details><summary>花圃 · 主场四格</summary><select id="fsa-flower"></select><div id="fsa-garden"></div>
+          <small>同品种跨花坛动态留种。无沤肥时优先垫种库存旱稻、其次大白菜，缺货直接种花。开启自动购买时，断种后仅补一粒，至少保留 2,000 资历。</small></details>
         <details><summary>钓鱼 · 手钓与捕鱼笼</summary><div id="fsa-fishing"></div></details>
         <details><summary>后院种植 · 后院四格</summary><select id="fsa-yardFlower"></select><div id="fsa-backyard"></div></details>
         <details><summary>养殖</summary><div id="fsa-animals"></div>
@@ -3734,6 +3907,7 @@
           panel.querySelector('#fsa-'+name).value=value;
         scheduleStatus('正在读取农场');
         await loadBoot();
+        restoreReceipts();
         scoped=false;
         if (Object.hasOwn(boot.preferences||{},'boxPlantSelect')) {
           try {
@@ -3746,6 +3920,7 @@
         if(fieldOn())await claimFarmAid();
         if (!running) return;
         waiting.clear();
+        restorePrep();
         beginLedger();
         if(researching()||recipeGrowing()){
           techJobs.clear(); techTeam=null; techSummary='';
