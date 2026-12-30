@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FS农场 自动极巨化
 // @namespace    fsfarm-auto
-// @version      6.3.2
+// @version      6.3.4
 // @author       yvesooi09
 // @homepageURL  https://github.com/frostpt09/fsfarm-auto
 // @supportURL   https://github.com/frostpt09/fsfarm-auto/issues
@@ -32,6 +32,7 @@
     buyBatch: 20,            // 每次补货数量
     reserve: 2000,           // 资历低于这个数就不再自动购买
     techFast: true,
+    sunflowerSeedsOnly:false,
     useGold: true,           // 极巨化中心格允许使用金坷垃
   };
   const CFG_KEY = 'fsfarm_auto_v3';
@@ -1824,13 +1825,62 @@
     }
     return list;
   }
+  // 与游戏配方书共用账号下的勾选记录。无记录表示使用游戏默认品质。
+  function qualityStore(){
+    try{
+      const saved=JSON.parse(localStorage.getItem('ff_workshop_quality_filters_v1:'+String(userId||'me'))||'{}');
+      if(saved&&typeof saved==='object'&&!Array.isArray(saved))return saved;
+    }catch{}
+    return null;
+  }
+  function recipeQuality(s,r,store){
+    const book=s.recipeBook?.recipes?.find(b=>r.recipeKey?b.recipeKey===r.recipeKey:Number(b.id)===Number(r.id));
+    const key=book?.recipeKey||r.recipeKey,id=Number(book?.id??r.id);
+    const saved=store?.[key],slots={},limits=new Map(),labels=[];
+    const stop=reason=>({invalid:true,blocked:true,summary:r.name+' · '+reason});
+    if(!store)return stop('品质设置读取失败，暂停制作');
+    if(saved!==undefined&&(!saved||typeof saved!=='object'||Array.isArray(saved)))return stop('品质设置异常');
+    if(saved&&(!book?.unlocked||!Number.isSafeInteger(id)||id<1||
+      (r.id&&Number(r.id)!==id)))return stop('无法核实配方书品质设置');
+    let blocked=false,bookOnly=false;
+    for(const ing of book?.ingredients||[]){
+      const allowed=saved?.[ing.slotKey],options=ing.qualityOptions;
+      const effective=ing.cropKey==='@attr:effective_food';
+      if(allowed===undefined&&!effective)continue;
+      const name=ing.cropName||ing.cropKey;
+      if(!Array.isArray(options)||!options.length)return stop(name+' 缺少品质数据');
+      if(allowed!==undefined){
+        if(!Array.isArray(allowed)||!allowed.length)return stop(name+' 未勾选任何品质');
+        if(!allowed.every(k=>options.some(o=>o.key===k)))return stop(name+' 品质选项已变化，请重新勾选');
+        slots[ing.slotKey]=[...new Set(allowed)];
+      }
+      const selected=allowed?options.filter(o=>allowed.includes(o.key)):options;
+      const qty=selected.reduce((n,o)=>n+Math.max(0,Number(o.stock)||0),0);
+      limits.set(ing.cropKey,{qty,allowNormal:!!allowed?.includes('normal')});
+      const names=allowed?selected.map(o=>o.colorName||o.name||o.key).join('、'):'全部品质';
+      labels.push(name+' · '+names+' · 可用 '+qty+'/'+ing.quantity);
+      if(qty<Number(ing.quantity))blocked=true;
+      bookOnly=true;
+    }
+    if(saved&&Object.keys(saved).some(k=>!Object.hasOwn(slots,k)))return stop('品质槽已变化，请重新核对配方书');
+    if(bookOnly&&(!Number.isSafeInteger(id)||id<1))return stop('配方编号缺失');
+    const filters=Object.keys(slots).length?{[String(id)]:slots}:null;
+    return {id,blocked,filters,limits,bookOnly,summary:labels.join('；')+(blocked?' · 等待符合品质的原料':'')};
+  }
+  function bookOrder(s,q){
+    const body={stationKey:s.stationKey,mode:'custom',items:[{recipeId:q.id,count:1}],continuous:false};
+    if(q.filters)body.filters=q.filters;
+    return ['workshop/batch/start',body];
+  }
   function craftOptions(w){
+    const store=qualityStore();
     return (w.stations||[]).filter(s=>s.unlocked).flatMap(s=>
       (s.discoveredRecipes||[]).filter(r=>r.ingredients?.length).map(r=>{
         const outputs=(r.outputs||[]).map(o=>(o.productName||o.productKey)+'×'+(o.quantity||1)+
           (o.probabilityPct!=null&&o.probabilityPct<100?' ('+o.probabilityPct+'%)':'')).join(' / ');
-        return {s,r,value:'craft:'+s.stationKey+':'+(r.recipeKey||r.id||r.name),
-          label:r.name+(outputs?' → '+outputs:''),materials:r.ingredients.map(i=>(i.cropName||i.cropKey)+'×'+i.quantity).join(' + ')};
+        const quality=recipeQuality(s,r,store);
+        return {s,r,quality,value:'craft:'+s.stationKey+':'+(r.recipeKey||r.id||r.name),
+          label:r.name+(outputs?' → '+outputs:''),materials:[r.ingredients.map(i=>(i.cropName||i.cropKey)+'×'+i.quantity).join(' + '),quality.summary].filter(Boolean).join('\n')};
       }));
   }
   function selectedCraft(options,value){
@@ -1906,13 +1956,27 @@
       for(const j of jobs.get(item)||[])if(j.status==='ready'&&Number(j.id)>0)
         claims.push(['workshop/claim',{jobId:Number(j.id)}]);
       if(count<=0||recipePath.has(item))return;
+      const quality=item.quality;
+      if(quality?.summary)notes.add(quality.summary);
+      if(quality?.invalid)return;
       recipePath.add(item);
       const used=new Set(r.ingredients.map(i=>i.cropKey)),inputs=[];
-      let canStart=true;
+      let canStart=!quality?.blocked&&(!quality?.bookOnly||safeFlowerInputs(r.ingredients,w));
       for(const i of r.ingredients){
         let k=i.cropKey;
         const qty=Number(i.quantity),total=qty*count;
         if(!k||!Number.isSafeInteger(qty)||qty<1){canStart=false;continue;}
+        const limit=quality?.limits.get(k);
+        if(limit){
+          // 属性槽由服务器按品质配料。普通品质未获允许时，不为该槽采购白色食材。
+          if(k.startsWith('@'))continue;
+          const available=Math.min(supply.get(k)??limit.qty,limit.qty);
+          supply.set(k,available);
+          if(!limit.allowNormal){
+            supply.set(k,Math.max(0,available-total));
+            continue;
+          }
+        }
         if(k.startsWith('@')){
           const attr=i.attribute||k.slice(6);
           const eligible=[...crops].filter(([id,c])=>!used.has(id)&&c.attributes?.includes(attr)&&
@@ -1941,7 +2005,7 @@
           supply.set(k,Math.max(0,(supply.get(k)||0)-total));
           continue;
         }
-        if((stock.get(k)||0)<qty)canStart=false;
+        if((limit?.qty??stock.get(k)??0)<qty)canStart=false;
         const gap=Math.max(0,total-(supply.get(k)||0));
         supply.set(k,Math.max(0,(supply.get(k)||0)-total));
         if(crops.has(k)){
@@ -1969,9 +2033,9 @@
         (!w.continuousByStation&&w.continuous?.active&&(!w.continuous.stationKey||w.continuous.stationKey===s.stationKey));
       if(canStart&&!active&&w.workers?.free>0&&(discover||item!==target||(jobs.get(item)?.length||0)<size)){
         const batch={big_pot:w.batchCook,brew_barrel:w.batchBrew,universal_machine:w.batchMachine}[s.stationKey];
-        if(batch?.unlocked===false||r.ingredients.some(i=>i.cropKey.startsWith('@'))||!Number(r.id))
+        if(!quality.bookOnly&&(batch?.unlocked===false||r.ingredients.some(i=>i.cropKey.startsWith('@'))||!Number(r.id)))
           orders.unshift(['workshop/start',{stationKey:s.stationKey,inputs}]);
-        else orders.unshift(['workshop/batch/start',{stationKey:s.stationKey,mode:'custom',items:[{recipeId:Number(r.id),count:1}],continuous:false}]);
+        else orders.unshift(bookOrder(s,quality));
       }
     }
     const size=Math.min(99,Math.max(1,Math.trunc(Number(cfg.growCount)||1)));
@@ -2052,7 +2116,11 @@
       if(active) continue;
       const r=target.r;
       if(!r?.ingredients?.length) continue;
-      if(!safeFlowerInputs(r.ingredients,w))continue;
+      if(target.quality.blocked||!safeFlowerInputs(r.ingredients,w))continue;
+      if(target.quality.bookOnly){
+        list.push(bookOrder(s,target.quality));
+        continue;
+      }
       if(r.ingredients.some(i=>i.cropKey==='@attr:fruit'||i.attribute==='fruit')){
         const picked=selectIngredients(r.ingredients,w);
         if(picked?.some(i=>i.cropKey==='white_strawberry')){
@@ -2064,7 +2132,7 @@
       if(Number.isSafeInteger(recipeId) && recipeId>0){
         // 新版配方书按 recipeId 自动投料，支持属性槽、品质和种子原料；
         // 不再用旧的 cropKey 预检拦住服务端本可完成的配方。
-        list.push(['workshop/batch/start',{stationKey:s.stationKey,mode:'custom',items:[{recipeId,count:1}],continuous:false}]);
+        list.push(bookOrder(s,target.quality));
         continue;
       }
       const inputs=[], need=new Map();
@@ -2101,6 +2169,7 @@
     savePrep();
   }
   function matchesPrep(p,j){
+    if(j?.ready)return !!(p.empty&&p.buff);
     return j&&!p.empty&&!p.buff&&!p.ornamental&&p.cropId===j.cropId&&
       (!j.plantedAt||j.plantedAt===p.plantedAt);
   }
@@ -2119,8 +2188,13 @@
     }
     return {slot:p.slot,action:'plant',cropId:id};
   }
-  function prepAction(p){
-    if(!matchesPrep(p,bedPrep.get(p.slot))||!usableBed(p))return null;
+  function prepAction(p,selected){
+    const job=bedPrep.get(p.slot);
+    if(!matchesPrep(p,job)||!usableBed(p))return null;
+    if(job.ready){
+      const cropId=selected||job.flowerId;
+      return seedQty(cropId)>0?{slot:p.slot,action:'plant',cropId}:null;
+    }
     if(p.canCompost)return {slot:p.slot,action:'compost',tier:farm.player.hasGoldenHoe?'gold':'normal'};
     if(p.canWater)return {slot:p.slot,action:'water'};
     if(p.canHarvest)return {slot:p.slot,action:'harvest'};
@@ -2129,7 +2203,11 @@
   async function runBed({slot,action,flowerId,...args}){
     if(!await act(slot,action,args))return false;
     const p=farm.beds?.find(b=>b.slot===slot);
-    if(flowerId&&p&&!p.empty&&p.cropId===args.cropId){
+    const job=bedPrep.get(slot);
+    if(action==='compost'&&job&&p?.empty&&p.buff){
+      bedPrep.set(slot,{flowerId:job.flowerId,ready:true});
+      savePrep();
+    }else if(flowerId&&p&&!p.empty&&p.cropId===args.cropId){
       bedPrep.set(slot,{flowerId,cropId:p.cropId,plantedAt:p.plantedAt});
       savePrep();
     }else if(bedPrep.has(slot)&&(!p||!matchesPrep(p,bedPrep.get(slot)))){
@@ -2177,13 +2255,22 @@
     if(!seeds&&!reserved&&fields.some(p=>usableBed(p)&&p.empty)&&
        !hasFlowerSource(crop.id)&&starter&&techCanBuy(starter))
       list.push(['flowerSeed',{key:starter,cropId:crop.id}]);
-    if(opt.seedNeed&&seedQty(crop.id)>=opt.seedNeed+flowerReserve(crop.id))seeds-=opt.seedNeed;
+    const oil=isSunflower(crop)&&opt.seedNeed?sunflowerBudget(crop.id,opt.seedNeed):null;
+    let gap=Infinity;
+    if(oil){
+      seeds=oil.available;
+      if(!cfg.sunflowerSeedsOnly&&oil.gap>0)gap=oil.gap;
+      else if(!cfg.sunflowerSeedsOnly&&oil.held<opt.seedNeed)gap=0;
+      notes?.push('向日葵种子 · 加工预留 '+oil.held+' · 在途预计 '+oil.future+' · 净缺 '+oil.gap);
+    }else if(opt.seedNeed&&seedQty(crop.id)>=opt.seedNeed+flowerReserve(crop.id))seeds-=opt.seedNeed;
     for(const p of [...fields].sort((a,b)=>Number(!!b.buff)-Number(!!a.buff))){
       if(p.locked||p.blocked||p.potatoMine) continue;
-      const prep=prepAction(p);
+      const prep=prepAction(p,crop.id);
       if(prep){list.push(['bed',prep]);continue;}
-      if(p.empty&&seeds>0){
-        list.push(['bed',flowerPlant(p,crop.id,used)]);
+      if(p.empty&&seeds>0&&gap>0){
+        const order=flowerPlant(p,crop.id,used);
+        list.push(['bed',order]);
+        gap-=netFlowerSeeds(p,order);
         seeds--;
       }
       if(p.empty || !ids.has(p.cropId)) continue;
@@ -2309,6 +2396,8 @@
   function pickExtra(groups,now,breed=false){
     // 同类任务轮流执行，防止频繁收蛋覆盖投料或领取。
     const orders=groups.flat().filter(o=>(blockedUntil.get(orderKey(o))||0)<=now);
+    const prepared=orders.find(([route,b])=>route==='bed'&&b.action==='plant'&&bedPrep.get(b.slot)?.ready);
+    if(prepared)return prepared;
     // 换鸡分两次请求，空位先补齐，避免被其他模块挤出本轮操作额度。
     if(breed){
       const fill=orders.find(([route,b])=>route==='backyard/action'&&[1,2,5,6].includes(+b.slot)&&
@@ -2375,10 +2464,14 @@
         const c=farm.compost;
         notes.push('堆肥桶 '+(Number(c.stage)||0)+'/'+(Number(c.maxStage)||5)+(c.full?' · 已满':c.waiting?' · 发酵中':' · 可投料'));
       }
+      let directSeedNeed=0;
       if(w){
         if(extra.recipe&&!recipeMode()){
           const target=selectedCraft(craftOptions(w),extra.recipe);
+          if(target&&!target.quality.invalid)
+            directSeedNeed=Number(target.r.ingredients.find(i=>i.cropKey==='seed:sunflower')?.quantity)||0;
           notes.push(target?'指定制作 · '+target.s.name+' · '+target.label:'指定物品不可用或重名，请停止后刷新并重新选择');
+          if(target?.quality.summary)notes.push(target.quality.summary);
         }
         notes.push(workshopSummary(w));
         if(extra.inspect) for(const s of w.stations||[]) for(const r of s.discoveredRecipes||[])
@@ -2386,8 +2479,9 @@
       }
       const linkedPlan=w&&(linkedCraft()||linkedDiscovery())?productionPlan(w):null;
       const flowers=[...new Set([extra.flower,extra.yardFlower].filter(Boolean))].map(flower=>{
-        const id=boot.crops.find(c=>c.ornamental&&c.name===flower)?.id;
-        return bedOrders({flower,seedNeed:linkedPlan?.seedNeeds.get(id)},(farm.beds||[]).filter(p=>extra[groups[bedGroup(p)][0]]===flower),notes);
+        const crop=boot.crops.find(c=>c.ornamental&&c.name===flower);
+        const seedNeed=linkedPlan?.seedNeeds.get(crop?.id)??(isSunflower(crop)?directSeedNeed:0);
+        return bedOrders({flower,seedNeed},(farm.beds||[]).filter(p=>extra[groups[bedGroup(p)][0]]===flower),notes);
       });
       const info=panel?.querySelector('#fsa-extra-info');
       if(info) info.textContent=notes.join('\n');
@@ -2548,6 +2642,7 @@
   }
   function resolveRecipeInputKey(token){
     const t=String(token??'').trim(); if(!t||t.startsWith('@'))return null;
+    if(['向日葵籽','向日葵子','向日葵种子'].includes(t)&&boot.crops.some(isSunflower))return 'seed:sunflower';
     if(/^food:\d+$/.test(t)||t.startsWith('seed:'))return t;
     let crop=boot.crops.find(c=>c.id===t||(c.costKey||c.id)===t);
     if(!crop)crop=boot.crops.find(c=>c.name===t);
@@ -3263,6 +3358,24 @@
     await loadFarm();
     log('已解锁 '+goal.name+' · '+stripEmoji(res.message||'已核验'));
   }
+  const isSunflower=c=>c?.ornamental&&((c.costKey||c.id)==='sunflower'||c.name==='向日葵');
+  const seedReturn=p=>Number(p.ornamentalSeedYield)>0?Number(p.ornamentalSeedYield):2*flowerYield(p);
+  // 在田植株播种成本已付，垫种格还需扣一粒。整批油料和繁种来源不能重复安排。
+  function sunflowerBudget(id,need){
+    const live=(farm.beds||[]).filter(p=>livingFlower(p,id)&&cfg.modules[bedGroup(p)]&&
+      (bedName(bedGroup(p))||researching()||recipeGrowing()));
+    const reserved=reservedSeeds(id);
+    const free=Math.max(0,seedQty(id)-reserved);
+    const batches=Math.min(Math.floor(need/10),Math.floor(Math.max(0,free-(live.length||reserved?0:1))/10));
+    const mult=Number(farm.player.nextCompostMultiplier)||(farm.player.hasGoldenHoe?3:2);
+    const future=live.reduce((n,p)=>n+seedReturn(p),0)+reserved*2*Math.max(1,Math.floor(mult));
+    return {available:free-batches*10,held:batches*10,gap:Math.max(0,need+1-free-future),future};
+  }
+  function netFlowerSeeds(p,order){
+    const mult=order.flowerId?Number(farm.player.nextCompostMultiplier)||(farm.player.hasGoldenHoe?3:2):
+      p.buff?Number(p.buffMultiplier)||2:1;
+    return Math.max(1,2*Math.floor(mult)-1);
+  }
   const flowerYield=p=>Math.max(1,Number(p.estimatedYield||p.harvestYield)||1);
   function flowerPlan(plan,id,fields=techBeds(),seedNeed=0,retiring=false){
     const beds=fields.filter(p=>livingFlower(p,id));
@@ -3270,21 +3383,23 @@
     const preparing=reservedSeeds(id,fields);
     const capacity=fields.filter(usableBed).length;
     const seedGoal=plan?.seedGoals?.has(id);
+    const sunflower=isSunflower(boot.crops.find(c=>c.id===id));
+    const onlySeeds=sunflower&&!retiring&&!plan&&cfg.sunflowerSeedsOnly;
     const need=plan?.missing.get(id)||0;
     const flowers=beds.filter(p=>p.ornamentalKind!=='seeds');
     const ripe=flowers.filter(p=>p.ornamentalKind==='bouquet')
-      .sort((a,b)=>flowerYield(b)-flowerYield(a)||a.slot-b.slot);
-    let expected=beds.filter(p=>p.ornamentalKind==='seeds').reduce((n,p)=>n+2*flowerYield(p),0);
+      .sort((a,b)=>seedReturn(b)-seedReturn(a)||a.slot-b.slot);
+    let expected=beds.filter(p=>p.ornamentalKind==='seeds').reduce((n,p)=>n+seedReturn(p),0);
     let bouquets=flowers.reduce((n,p)=>n+flowerYield(p),0);
     // 指定花坛为下一轮和工坊备种；切换品种后只保留繁殖来源。
     // 科技和配方按剩余花束缺口估算还要播多少格。
     const target=()=>retiring?1:!plan?capacity+seedNeed:
       seedGoal?seeds+need:Math.max(1,Math.min(capacity,need-bouquets));
     for(const p of ripe){
-      if(seeds+expected>=target())break;
+      if(!onlySeeds&&seeds+expected>=target())break;
       keep.add(p.slot);
       bouquets-=flowerYield(p);
-      expected+=2*flowerYield(p);
+      expected+=seedReturn(p);
     }
     return {keep,slot:keep.values().next().value??null,expected,
       covered:seedGoal?expected+2*(bouquets+preparing)>=need:need<=bouquets+preparing,
@@ -3299,7 +3414,10 @@
       if(beds){
         const f=flowerPlan(plan,id);
         const reserved=reservedSeeds(id);
-        if(f.covered||f.waiting||(reserved&&seedQty(id)<=reserved)||(!seedQty(id)&&hasFlowerSource(id)))continue;
+        if(isSunflower(crop)&&plan.seedGoals?.has(id)&&plan.seedNeeds?.get(id)){
+          const oil=sunflowerBudget(id,plan.seedNeeds.get(id));
+          if(!oil.gap||(!oil.available&&(seedQty(id)||reserved||hasFlowerSource(id))))continue;
+        }else if(f.covered||f.waiting||(reserved&&seedQty(id)<=reserved)||(!seedQty(id)&&hasFlowerSource(id)))continue;
       }
       targets.push({id,seed:SEED_ITEM[id]});
     }
@@ -3324,6 +3442,9 @@
     if(!running || p.locked || p.potatoMine) return;
     if(p.canClear && !p.empty) return act(p.slot,'clear');
     if(p.blocked) return;
+    if(bed&&bedPrep.get(p.slot)?.ready&&!seedQty(bedPrep.get(p.slot).flowerId)){
+      bedPrep.delete(p.slot);savePrep();
+    }
     if(bed&&matchesPrep(p,bedPrep.get(p.slot))){
       const prep=prepAction(p);
       if(prep)return runBed(prep);
@@ -3543,7 +3664,7 @@
     panel.style.cssText = 'position:fixed;right:12px;bottom:12px;width:min(380px,96vw);max-height:90vh;overflow:auto;z-index:99999;background:#1e1f24;color:#eee;border:1px solid #555;border-radius:10px;font:12px/1.5 system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,.4)';
     panel.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #444;cursor:move" id="fsa-head">
-        <b>FS农场 · 手动回收 v6.3.2</b>
+        <b>FS农场 · 手动回收 v6.3.4</b>
         <span><button id="fsa-toggle">开始</button> <button id="fsa-min">–</button></span>
       </div>
       <div id="fsa-body" style="padding:8px 10px">
@@ -3585,6 +3706,7 @@
         <div id="fsa-plan" style="white-space:pre-line;color:#bdebd4">开始后自动识别土地 · 仅用资历补货</div>
           <details><summary>堆肥桶</summary><div id="fsa-field"></div></details>
         </details>
+        <label><input type="checkbox" id="fsa-sun-seeds"> 向日葵只收种子（指定花坛，等结果期再收）</label>
         <button id="fsa-refresh-options" type="button">刷新花卉和饲料库存</button>
         <small id="fsa-options-status"></small>
         <details><summary>花圃 · 主场四格</summary><select id="fsa-flower"></select><div id="fsa-garden"></div>
@@ -3596,6 +3718,7 @@
           <small>保留 10 份，鸡只吃主粮。</small>
         </details>
         <details><summary>工坊</summary>
+          <small>已解锁配方沿用游戏配方书的「允许品质」。取消全部勾选会暂停该配方。修改后可刷新物品查看可用库存。</small>
           <button id="fsa-craft-refresh" type="button">刷新已解锁物品</button>
           <label>指定物品
             <select id="fsa-craft" style="width:100%"><option value="">关闭指定制作</option></select>
@@ -3715,7 +3838,7 @@
     $('#fsa-craft-refresh').onclick=async()=>{
       if(running||busy)return;
       busy=true;
-      try{renderCraft(await api('/FSfarm/api/workshop'));}
+      try{await loadBoot();renderCraft(await api('/FSfarm/api/workshop'));}
       catch(e){craftInfo.textContent='读取失败 · '+e.message;}
       finally{busy=false;}
     };
@@ -3775,6 +3898,7 @@
 
     $('#fsa-buy').checked = cfg.autoBuy;
     $('#fsa-aid').checked = cfg.autoClaimAid !== false;
+    $('#fsa-sun-seeds').checked=!!cfg.sunflowerSeedsOnly;
     $('#fsa-batch').value = cfg.buyBatch;
     $('#fsa-reserve').value = cfg.reserve;
     $('#fsa-gold').checked = cfg.useGold;
@@ -3819,6 +3943,7 @@
       else modeTip();
     });
     modeTip();
+    bind('#fsa-sun-seeds','sunflowerSeedsOnly');
     bind('#fsa-buy', 'autoBuy'); bind('#fsa-aid', 'autoClaimAid'); bind('#fsa-batch', 'buyBatch', Number); bind('#fsa-reserve', 'reserve', Number);
     bind('#fsa-gold', 'useGold'); bind('#fsa-tick', 'tickMs', Number); bind('#fsa-gap', 'actionGapMs', Number);
     bind('#fsa-fast','techFast');

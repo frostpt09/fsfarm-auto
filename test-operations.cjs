@@ -82,6 +82,10 @@ return (async()=>{
   assert.equal(fixed()[0].tier,'normal')
   player.hasGoldenHoe=true
   await runBed(fixed()[0])
+  assert.equal(reservedSeeds('sun'),1)
+  bedPrep.clear();restorePrep()
+  assert.equal(reservedSeeds('sun'),1)
+  assert.equal(fixed()[0].slot,100)
   await runBed(fixed()[0])
   assert.deepEqual(actions,[[100,'plant',{cropId:'upland_rice'}],[100,'compost',{tier:'gold'}],[100,'plant',{cropId:'sun'}]])
   assert.equal(reservedSeeds('sun'),0)
@@ -98,5 +102,35 @@ return (async()=>{
   assert.equal(actions.at(-1)[1],'compost')
   await techPlot(farm.beds[0],plan,true)
   assert.equal(actions.at(-1)[2].cropId,'sun')
+  cfg.mode='recipeGrow'
+  extra.flower=extra.yardFlower='向日葵'
+  farm.beds=Array.from({length:8},(_,i)=>empty(100+i))
+  const sowForOil=(seedNeed=10)=>bedOrders({flower:'向日葵',seedNeed}).map(o=>o[1])
+  player.seeds.sun=9
+  assert.equal(sowForOil().length,2,'九粒种子，净增两粒后可榨油并留种')
+  player.seeds.sun=19
+  assert.equal(sowForOil(20).length,2)
+  player.seeds.sun=10
+  assert.equal(sowForOil().length,1)
+  player.seeds.sun=9
+  player.seeds.upland_rice=8
+  assert.deepEqual(sowForOil(),[{slot:100,action:'plant',cropId:'upland_rice',flowerId:'sun'}])
+  await runBed(sowForOil()[0])
+  assert.deepEqual(sowForOil(),[])
+  Object.assign(farm.beds[0],{canCompost:true,canHarvest:true})
+  await runBed(sowForOil()[0])
+  assert.deepEqual(sowForOil(),[{slot:100,action:'plant',cropId:'sun'}])
+  await runBed(sowForOil()[0])
+  assert.equal(player.seeds.sun,8)
+  Object.assign(farm.beds[0],{canHarvest:true,ornamentalKind:'bouquet',estimatedYield:1,ornamentalSeedYield:6})
+  assert.deepEqual(sowForOil(),[])
+  assert.equal(sunflowerBudget('sun',10).future,6)
+  cfg.sunflowerSeedsOnly=true
+  player.seeds.sun=30
+  assert(!fixed().some(b=>b.action==='harvest'))
+  farm.beds[0].ornamentalKind='seeds'
+  assert(fixed().some(b=>b.action==='harvest'))
+  assert.equal(resolveRecipeInputKey('向日葵籽'),'seed:sunflower')
+  assert.equal(resolveRecipeInputKey('向日葵'),'sunflower')
   console.log('Purchase isolation, inventory reconciliation and bed rotation OK')
 })()})();`)
