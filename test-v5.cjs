@@ -21,7 +21,7 @@ eval(code.slice(0,code.indexOf('  // 等页面加载完'))+`
  const orders=yardOrders(y,opts).map(x=>x[1])
  assert.deepEqual(orders.map(x=>x.action),['collect_eggs','claim','deploy','take_out','feed','trough_deposit'])
  assert.equal(orders[2].waterSlot,2)
- assert.equal(orders.at(-1).quantity,2)
+ assert.equal(orders.at(-1).quantity,1) // 12 - 10 reserved - 1 chick
  y.feedOptions[0].quantity=10
  assert.equal(yardOrders(y,opts).length,4)
  const w={fishBag:[{id:2,fishKey:'koi',fishName:'锦鲤',meatYield:3},{id:3,fishName:'对虾',meatYield:2}],animalBag:[{species:'chicken',adult:true,id:1,meatYield:10},{species:'pig',adult:false,id:2,meatYield:2}],workers:{free:1},stations:[{stationKey:'barrel',unlocked:true,discoveredRecipes:[{name:'酿酒',ingredients:[{cropKey:'potato',quantity:10}]}]}]}

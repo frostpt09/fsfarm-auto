@@ -85,6 +85,34 @@ return (async()=>{
  assert.equal(warehouseValue(),20)
  const y={inventory:{chicken:1},animals:[1,2,5,6].map(slot=>({slot,isMidpart:slot!==2,adult:true}))}
  assert.deepEqual(yardOrders(y,{breed:true})[0][1],{action:'take_out',slot:2})
+ const coop=structuredClone(y)
+ coop.inventory.chicken=0
+ assert.deepEqual(yardOrders(coop,{breed:true}),[])
+ coop.animalBag=[{id:11,species:'chicken',name:'中分鸡',isMidpart:false},{id:12,species:'chicken',speciesName:'中分鸡'}]
+ assert.deepEqual(yardOrders(coop,{breed:true})[0][1],{action:'take_out',slot:2})
+ coop.animals[1].isMidpart=1
+ assert.deepEqual(yardOrders(coop,{breed:true}),[])
+ coop.animals.splice(1,1)
+ coop.inventory.chicken=2
+ assert.deepEqual(yardOrders(coop,{breed:true,place:true}),[['backyard/action',{action:'put_back',slot:2,bagId:12}]])
+ assert.deepEqual(yardOrders(coop,{}),[])
+ const refill=yardOrders(coop,{breed:true})[0]
+ const other=['backyard/action',{action:'collect_eggs'}]
+ lastDone.set(orderKey(refill),5)
+ assert.equal(pickExtra([[other,refill]],6,true),refill)
+ blockedUntil.set(orderKey(refill),10)
+ assert.equal(pickExtra([[other,refill]],6,true),other)
+ blockedUntil.delete(orderKey(refill))
+ coop.animalBag=[]
+ assert.deepEqual(yardOrders(coop,{breed:true})[0][1],{action:'place',slot:2,species:'chicken'})
+ coop.inventory.chicken=0
+ assert.deepEqual(yardOrders(coop,{breed:true}),[])
+ const shared={animals:[1,2].map(slot=>({slot,due:true,adult:false})),trough:{capacity:10,used:0},
+   feedOptions:[{source:'crop',name:'小麦',quantity:11,key:'wheat',cropId:1,staple:true}]}
+ const feeding={chicken:true,pig:true,feed:'小麦'}
+ assert.deepEqual(yardOrders(shared,feeding).map(o=>o[1].action),['feed'])
+ shared.feedOptions[0].quantity=13
+ assert.deepEqual(yardOrders(shared,feeding).map(o=>o[1].quantity||o[1].action),['feed','feed',1])
  const orders=yardOrders({eggs:{cache:2},trough:{capacity:10,used:0},feedOptions:[{source:'crop',name:'小麦',quantity:15,key:'wheat'}]},{eggs:true,pig:true,feed:'小麦'})
  lastDone.set(orderKey(orders[0]),1)
  assert.equal(pickExtra([orders],2)[1].action,'trough_deposit')
@@ -92,5 +120,40 @@ return (async()=>{
  const next=structuredClone(farm);next.player.crops.a+=8
  pendingAction={path:'/FSfarm/api/farm/action',body:{action:'harvest_all'}}
  recordChange(farm,next);assert.equal(ledger.gross,80)
+ cfg.modules={animals:true,field:true}
+ cfg.mode='recipeGrow';cfg.autoBuy=true;cfg.reserve=0
+ Object.assign(extra,{breed:true,buyChick:true,place:true})
+ boot.shopItems.push({category:'SEED',name:'小鸡幼崽',id:'chick',enabled:true,price:25})
+ const pen={animals:structuredClone(y.animals),inventory:{chicken:0,pig:0},animalBag:[]}
+ assert.deepEqual(yardOrders(pen,activeExtras()),[['young',{species:'chicken'}]])
+ assert.deepEqual(yardOrders(pen,{place:true,buyPig:true}),[['young',{species:'pig'}]])
+ assert.deepEqual(yardOrders({...pen,animals:pen.animals.map(a=>({...a,isMidpart:true}))},activeExtras()),[])
+ assert.equal(yardOrders({...pen,animalBag:[{species:'chicken',speciesName:'中分鸡',id:14}]},activeExtras())[0][1].action,'take_out')
+ assert.deepEqual(yardOrders({...pen,inventory:{}},activeExtras()),[])
+ farm.backyardUnlocked=true;farm.player.seniority=2024
+ const events=[]
+ let deliver=false
+ api=async(path,b)=>{
+   if(path.endsWith('/backyard'))return structuredClone(pen)
+   if(path.endsWith('/buy')){
+     events.push('buy');assert.equal(b.quantity,1);assert.equal(b.itemId,'chick')
+     if(deliver)pen.inventory.chicken++
+     return {farm:structuredClone(farm)}
+   }
+   if(path.endsWith('/backyard/action')){
+     events.push(b.action);assert.equal(b.slot,2)
+     if(b.action==='take_out')pen.animals.splice(1,1)
+     else {pen.animals.push({slot:2,adult:false,isMidpart:false});pen.inventory.chicken--}
+     return {}
+   }
+   throw Error(path)
+ }
+ loadFarm=async()=>{}
+ const cycle=async()=>{nextExtra=0;await runExtras()}
+ await cycle();assert.deepEqual(events,[])
+ farm.player.seniority=2025;delete exhausted.chick;blockedUntil.clear()
+ await cycle();await cycle();assert.deepEqual(events,['buy'])
+ deliver=true;blockedUntil.clear()
+ await cycle();assert.deepEqual(events,['buy','buy','take_out','place'])
  console.log('Tax, production value, multiple workers, inventory, chicken, fairness and ledger OK')
 })()})();`)

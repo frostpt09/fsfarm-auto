@@ -5,6 +5,7 @@ const nodes={}
 let mockFishing
 const PointerEvent=class{}
 class Element{
+  set id(value){nodes['#'+value]=this}
   style={};options=[];children=[]
   set innerHTML(html){
     for(const [,id] of html.matchAll(/id="([^"]+)"/g)){
@@ -32,6 +33,10 @@ return (async()=>{
   assert(nodes['#fsa-feed'].options.some(o=>o.value==='小麦'))
   assert.equal(nodes['#fsa-feed'].options[0].value,'')
   assert(!nodes['#fsa-storage'].hidden)
+  nodes['#fsa-link-discover'].onclick()
+  assert(linkedDiscovery()&&activeExtras().prepareRecipes)
+  assert(nodes['#fsa-grow'].hidden)
+  cfg.discover=false;cfg.mode='profit';cfg.modules.workshop=false
   panel=statBox=null
   running=true
   const only=k=>{for(const x of Object.keys(cfg.modules))cfg.modules[x]=x===k}

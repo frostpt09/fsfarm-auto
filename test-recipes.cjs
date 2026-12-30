@@ -128,6 +128,19 @@ return (async()=>{
   const end=Date.now()+80000
   assert(recipeScheduleForJobs({jobs:[{status:'running',finishAt:end-30000},{status:'running',finishAt:end}]})>=end)
 
+  const generic={recipeKey:'machine_rotten_flower',name:'花朵试做',unlocked:false}
+  w.stations[0].recipeBook.recipes=[generic]
+  w.materialInventory=[{productKey:'red_rose',quantity:10,usableAsInput:true}]
+  starts=[];resetRecipeCollector();await runRecipes()
+  assert.equal(starts.length,1)
+  w.jobs[0].status='ready';recipeNextAt=0
+  await runRecipes()
+  const unresolved=recipeBookSummary(w,{}).locked[0]
+  assert(recipeHistory().failed.includes(recipeSignature(unresolved)))
+  boot.crops.find(c=>c.id==='crop_9').attributes=['flower']
+  w.materialInventory[0].productKey='blue_hyacinth'
+  recipeNextAt=0;await runRecipes()
+  assert.equal(starts.length,1,'更换花种不能绕过失败记录')
   const rec3={id:4,recipeKey:'bigpot_egg_fried_rice',name:'蛋炒饭',unlocked:false}
   w.stations[0].recipeBook.recipes=[rec3]
   w.jobs=[];w.workers.free=1;unlockOnClaim=true;starts=[]

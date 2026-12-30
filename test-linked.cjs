@@ -44,7 +44,7 @@ w.jobs=[];w.materialInventory[0].quantity=8
 assert.equal(orders()[0][1].items[0].recipeId,2)
 w.jobs=[{id:44,stationKey:'pot',status:'running',inputs:bun.ingredients}]
 w.materialInventory[0].quantity=2
-assert.equal(gap(),0)
+assert.equal(gap(),20,'成品加工中仍应补下一批原料')
 w.jobs=[];w.stations[0].unlocked=false
 assert.equal(gap(),0)
 assert.deepEqual(orders(),[])
@@ -58,5 +58,19 @@ assert.equal(orders()[0][1].items[0].recipeId,1)
 cfg.modules.field=false
 assert(!linkedCraft())
 assert.equal(orders()[0][1].items[0].recipeId,2)
+cfg.modules.field=true
+boot.crops.push({id:'tomato',name:'番茄'},{id:'upland_rice',name:'旱稻'})
+const dish=(id,crop,productKey,productName)=>({id,name:productName,ingredients:[input(crop,10)],
+  outputs:[{productKey,productName,probabilityPct:100}]})
+w.stations[1].discoveredRecipes.push(dish(8,'tomato','heinz_ketchup','亨氏番茄酱'),dish(9,'upland_rice','rice_ball','稻叶白饭团'))
+bun.ingredients=[input('heinz_ketchup',2),input('rice_ball',3)]
+assert.equal(recipeCropPlan(w).missing.get('tomato'),20)
+assert.equal(recipeCropPlan(w).missing.get('upland_rice'),30)
+farm.player.crops.upland_rice=10
+assert.equal(orders()[0][1].items[0].recipeId,9)
+boot.shopItems.push({category:'FARM_FOOD',id:104,name:'鲤鱼生肉'})
+w.materialInventory.push({productKey:'food:104',quantity:16,usableAsInput:true})
+bun.ingredients=[input('@attr:aquatic',5)]
+assert.deepEqual(orders()[0][1].inputs,[input('food:104',5)])
 console.log('Linked crafting, yield, claims, in-flight jobs, seed reserve and opt-out OK')
 })();`)
