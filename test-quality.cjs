@@ -27,6 +27,15 @@ return (async()=>{
    assert.equal(route,'workshop/batch/start')
    assert.deepEqual(b.filters,{'43':{[attr]:['normal']}})
    assert.equal(b.items[0].recipeId,43)
+   w.workers.free=10
+   assert.equal(orders()[0][1].items[0].count,1)
+   set(['delicious'])
+   assert.equal(orders()[0][1].items[0].count,3)
+   cfg.craftQueue=['craft:missing:1']
+   assert.equal(orders()[0][1].items[0].count,3)
+   set([])
+   assert.deepEqual(orders(),[])
+   cfg.craftQueue=[];w.workers.free=1
    set(['delicious','normal'])
    assert.deepEqual(orders()[0][1].filters['43'][attr],['delicious','normal'])
    set([]);assert.deepEqual(orders(),[])

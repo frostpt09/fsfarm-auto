@@ -6,7 +6,9 @@ let mockFishing
 const PointerEvent=class{}
 class Element{
   set id(value){nodes['#'+value]=this}
-  style={};options=[];children=[]
+  value='';style={};options=[];children=[]
+  setAttribute(name,value){this[name]=value}
+  replaceChildren(...xs){this.children=xs}
   set innerHTML(html){
     for(const [,id] of html.matchAll(/id="([^"]+)"/g)){
       assert(!nodes['#'+id],id)
@@ -33,7 +35,50 @@ return (async()=>{
   assert(nodes['#fsa-feed'].options.some(o=>o.value==='小麦'))
   assert.equal(nodes['#fsa-feed'].options[0].value,'')
   assert(!nodes['#fsa-storage'].hidden)
+  const oldBoot=loadBoot,oldApi=api
+  loadBoot=async()=>{}
+  let reads=0
+  api=async(path,body)=>{
+    assert.equal(path,'/FSfarm/api/workshop');assert(!body);reads++
+    return {stations:['pot','machine'].map((stationKey,n)=>({stationKey,name:n?'万能农机':'大锅',unlocked:true,
+      recipeBook:{recipes:(n?[3]:[1,2]).map(id=>({id,name:'菜'+id,unlocked:true,ingredients:[{cropKey:'wheat',cropName:id===2?'面粉':'小麦',quantity:10}]}))}}))}
+  }
+  const section=nodes['#fsa-workshop-section'],bookUI=nodes['#fsa-book'],findUI=nodes['#fsa-find']
+  // 先启动，再展开工坊。以已有生产请求恢复配方名称，不重复读接口或修改队列。
+  running=true;extra.recipe='craft:machine:3';cfg.modules.workshop=true
+  farm={player:{},beds:[]};boot={crops:[],shopItems:[]}
+  section.open=true;await section.ontoggle()
+  assert.equal(reads,0)
+  await runExtras()
+  assert.equal(nodes['#fsa-queue'].children[0].children[0].textContent,'1. 菜3')
+  bookUI.children[0].onclick()
+  assert.deepEqual(queueValues(extra.recipe),['craft:machine:3'])
+  running=false
+  nodes['#fsa-clear-craft'].onclick()
+  await section.ontoggle()
+  assert.equal(reads,1)
+  assert.equal(bookUI.children.length,3)
+  nodes['#fsa-stations'].children[1].onclick()
+  assert.equal(bookUI.children.length,2)
+  const check=i=>bookUI.children[i].onclick()
+  check(0);assert.equal(bookUI.children[0]['aria-pressed'],'true')
+  assert(cfg.modules.workshop)
+  check(0);assert.equal(extra.recipe,'')
+  check(0);findUI.value='面粉';findUI.oninput()
+  assert.equal(bookUI.children.length,1);check(0)
+  findUI.value='';findUI.oninput()
+  nodes['#fsa-priority'].onclick();assert.equal(cfg.craftPolicy,'priority')
+  nodes['#fsa-even'].onclick();assert.equal(cfg.craftPolicy,'even')
+  await nodes['#fsa-craft-refresh'].onclick()
+  assert.equal(reads,2)
+  assert.deepEqual(queueValues(extra.recipe),['craft:pot:1','craft:pot:2'])
+  nodes['#fsa-queue'].children[1].children[1].onclick()
+  assert.deepEqual(queueValues(extra.recipe),['craft:pot:2','craft:pot:1'])
+  nodes['#fsa-link-craft'].onclick()
+  assert.equal(cfg.craftQueue.length,1)
+  loadBoot=oldBoot;api=oldApi
   nodes['#fsa-link-discover'].onclick()
+  assert.deepEqual(queueValues(extra.recipe),[])
   assert(linkedDiscovery()&&activeExtras().prepareRecipes)
   assert(nodes['#fsa-grow'].hidden)
   cfg.discover=false;cfg.mode='profit';cfg.modules.workshop=false
